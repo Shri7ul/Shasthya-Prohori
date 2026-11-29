@@ -29,6 +29,14 @@ export const CONDITION_IDS = ['dengue', 'dehydration', 'skin_infection'] as cons
 export type ConditionId = (typeof CONDITION_IDS)[number];
 export type RiskLevel = 'low' | 'medium' | 'high';
 
+export type ExtractionConfidence = 'low' | 'medium' | 'high';
+
+export interface SymptomExtraction {
+  readonly symptoms: SymptomId[];
+  readonly unmapped: string[];
+  readonly confidence: ExtractionConfidence;
+}
+
 export interface FloodContext {
   readonly floodActive: boolean;
   readonly daysSinceFloodPeak: number | null;

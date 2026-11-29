@@ -48,6 +48,7 @@ interface SentinelContextValue {
   readonly floodContext: FloodContext;
   readonly selectedUpazila: (typeof upazilas)[number] | null;
   readonly toggleSymptom: (symptom: SymptomId) => void;
+  readonly mergeSymptoms: (symptoms: readonly SymptomId[]) => void;
   readonly setDistrict: (districtId: DistrictId) => void;
   readonly setUpazila: (upazilaId: string) => void;
   readonly setScenario: (scenarioId: ScenarioId) => void;
@@ -76,6 +77,16 @@ export function SentinelProvider({ children }: { readonly children: ReactNode })
             ? previous.symptoms.filter((item) => item !== symptom)
             : [...previous.symptoms, symptom],
         }));
+      },
+      mergeSymptoms: (symptoms) => {
+        setState((previous) => {
+          const additions = symptoms.filter(
+            (symptom, index) =>
+              !previous.symptoms.includes(symptom) && symptoms.indexOf(symptom) === index,
+          );
+          if (additions.length === 0) return previous;
+          return { ...previous, symptoms: [...previous.symptoms, ...additions] };
+        });
       },
       setDistrict: (districtId) => {
         setState((previous) => ({

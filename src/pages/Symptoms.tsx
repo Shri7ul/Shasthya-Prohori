@@ -1,11 +1,12 @@
 import { Link, useNavigate } from 'react-router-dom';
 import IconPicker from '../components/IconPicker';
+import VoiceInput from '../components/VoiceInput';
 import StepIndicator from '../components/StepIndicator';
 import { bn } from '../i18n/bn';
 import { useSentinel } from '../lib/flow';
 
 export default function Symptoms() {
-  const { state, toggleSymptom } = useSentinel();
+  const { state, toggleSymptom, mergeSymptoms } = useSentinel();
   const navigate = useNavigate();
   const count = state.symptoms.length;
 
@@ -27,28 +28,16 @@ export default function Symptoms() {
         <p className="mt-2 text-[13px] font-semibold leading-relaxed text-slate-600">{bn.symptomsPage.subtitle}</p>
       </header>
 
-      <div className="mt-4 grid grid-cols-2 gap-2">
+      <div className="mt-4">
+        <VoiceInput selected={state.symptoms} onMerge={mergeSymptoms} />
         <button
           type="button"
           disabled
-          className="flex min-h-[58px] items-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-white/60 px-3 py-2 text-left"
-        >
-          <span aria-hidden="true" className="text-xl opacity-60">{bn.symptomsPage.voiceEmoji}</span>
-          <span className="min-w-0">
-            <span className="block text-[11px] font-bold text-slate-500">{bn.symptomsPage.voiceSoon}</span>
-            <span className="mt-0.5 inline-block rounded-full bg-slate-200 px-1.5 py-0.5 text-[8px] font-black text-slate-500">
-              {bn.symptomsPage.comingSoon}
-            </span>
-          </span>
-        </button>
-        <button
-          type="button"
-          disabled
-          className="flex min-h-[58px] items-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-white/60 px-3 py-2 text-left"
+          className="mt-2 flex w-full min-h-[54px] items-center gap-3 rounded-2xl border border-dashed border-slate-300 bg-white/60 px-3 py-2 text-left"
         >
           <span aria-hidden="true" className="text-xl opacity-60">{bn.symptomsPage.photoEmoji}</span>
-          <span className="min-w-0">
-            <span className="block text-[11px] font-bold text-slate-500">{bn.symptomsPage.photoSoon}</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[12px] font-bold text-slate-500">{bn.symptomsPage.photoSoon}</span>
             <span className="mt-0.5 inline-block rounded-full bg-slate-200 px-1.5 py-0.5 text-[8px] font-black text-slate-500">
               {bn.symptomsPage.comingSoon}
             </span>

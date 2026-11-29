@@ -1,0 +1,662 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  coerceExtraction,
+  extractSymptomsLocal,
+  isSymptomId,
+} from '../engine/localExtraction';
+import {
+  SYMPTOM_IDS,
+  type ExtractionConfidence,
+  type SymptomExtraction,
+  type SymptomId,
+} from '../engine/types';
+import { bn, formatBnNumber, symptomCopy } from '../i18n/bn';
+import {
+  MAX_AUDIO_BYTES,
+  MAX_RECORDING_SECONDS,
+  fileExtensionForMime,
+  isVoiceRecordingSupported,
+  pickRecorderMimeType,
+} from '../lib/audio';
+import { readJson, writeJson } from '../lib/storage';
+
+const CONSENT_KEY = 'shasthya-prohori.voice-consent.v1';
+const MAX_TEXT_CHARS = 1000;
+
+type Phase = 'idle' | 'requesting' | 'recording' | 'uploading';
+type NoticeTone = 'info' | 'success' | 'warning' | 'error';
+
+interface Notice {
+  readonly tone: NoticeTone;
+  readonly text: string;
+}
+
+interface VoiceInputProps {
+  readonly selected: readonly SymptomId[];
+  readonly onMerge: (symptoms: readonly SymptomId[]) => void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function apiErrorCode(value: unknown): string | null {
+  if (!isRecord(value)) return null;
+  const error = value.error;
+  if (!isRecord(error) || typeof error.code !== 'string') return null;
+  return error.code;
+}
+
+function transcriptFrom(value: unknown): string | null {
+  if (!isRecord(value) || typeof value.text !== 'string') return null;
+  const text = value.text.trim();
+  return text.length > 0 ? text : null;
+}
+
+async function readPayload(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+function messageForApiCode(code: string | null): string {
+  if (code === 'too_large') return bn.voice.tooLarge;
+  if (code === 'rate_limited') return bn.voice.rateLimited;
+  if (code === 'not_configured') return bn.voice.notConfigured;
+  return bn.voice.upstream;
+}
+
+function microphoneErrorMessage(error: unknown): string {
+  const name =
+    typeof error === 'object' && error !== null && 'name' in error
+      ? (error as { name?: unknown }).name
+      : '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return bn.voice.permissionDenied;
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
+    return bn.voice.noMic;
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return bn.voice.micBusy;
+  }
+  return bn.voice.recError;
+}
+
+function noticeClass(tone: NoticeTone): string {
+  const base = 'rounded-xl border px-3 py-2.5 text-[11px] font-semibold leading-relaxed';
+  if (tone === 'success') return base + ' border-teal-200 bg-teal-50 text-teal-900';
+  if (tone === 'warning') return base + ' border-amber-200 bg-amber-50 text-amber-950';
+  if (tone === 'error') return base + ' border-red-200 bg-red-50 text-red-900';
+  return base + ' border-slate-200 bg-slate-50 text-slate-700';
+}
+
+export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
+  const [isOnline, setIsOnline] = useState<boolean>(
+    () => (typeof navigator === 'undefined' ? true : navigator.onLine),
+  );
+  const [consent, setConsent] = useState<boolean>(() => readJson<boolean>(CONSENT_KEY, false));
+  const [showConsent, setShowConsent] = useState(false);
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [seconds, setSeconds] = useState(0);
+  const [transcript, setTranscript] = useState('');
+  const [staged, setStaged] = useState<SymptomId[]>([]);
+  const [unmapped, setUnmapped] = useState<string[]>([]);
+  const [confidence, setConfidence] = useState<ExtractionConfidence | null>(null);
+  const [alreadySelected, setAlreadySelected] = useState<SymptomId[]>([]);
+  const [extracting, setExtracting] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [summary, setSummary] = useState<string | null>(null);
+  const [manualAdd, setManualAdd] = useState<SymptomId | ''>('');
+  const [voiceSupported] = useState(() => isVoiceRecordingSupported());
+
+  const mountedRef = useRef(true);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+  const cancelledRef = useRef(false);
+
+  function clearTimer(): void {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  }
+
+  function stopStream(): void {
+    const stream = streamRef.current;
+    if (stream) {
+      for (const track of stream.getTracks()) track.stop();
+      streamRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelledRef.current = true;
+      clearTimer();
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore teardown races.
+        }
+      }
+      stopStream();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (phase !== 'recording' || seconds < MAX_RECORDING_SECONDS) return;
+    setNotice({ tone: 'info', text: bn.voice.limitReached });
+    stopRecording();
+  }, [phase, seconds]);
+
+  async function uploadAudio(blob: Blob, mimeType: string): Promise<void> {
+    setPhase('uploading');
+    setNotice({ tone: 'info', text: bn.voice.uploading });
+    try {
+      const form = new FormData();
+      form.append('audio', blob, 'voice.' + fileExtensionForMime(mimeType));
+      const response = await fetch('/api/transcribe', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(45_000),
+      });
+      const payload = await readPayload(response);
+      if (!mountedRef.current) return;
+      if (!response.ok) {
+        setNotice({ tone: 'error', text: messageForApiCode(apiErrorCode(payload)) });
+        return;
+      }
+      const text = transcriptFrom(payload);
+      if (!text) {
+        setNotice({ tone: 'error', text: bn.voice.upstream });
+        return;
+      }
+      const clipped = text.length > MAX_TEXT_CHARS ? text.slice(0, MAX_TEXT_CHARS) : text;
+      setTranscript(clipped);
+      setStaged([]);
+      setUnmapped([]);
+      setConfidence(null);
+      setAlreadySelected([]);
+      setSummary(null);
+      setNotice({
+        tone: 'success',
+        text: clipped.length < text.length
+          ? bn.voice.transcribed + ' ' + bn.voice.textTrimmed
+          : bn.voice.transcribed,
+      });
+    } catch {
+      if (mountedRef.current) {
+        setNotice({ tone: 'error', text: bn.voice.upstream });
+      }
+    } finally {
+      if (mountedRef.current) setPhase('idle');
+    }
+  }
+
+  function stopRecording(): void {
+    clearTimer();
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+      return;
+    }
+    stopStream();
+    setPhase('idle');
+    setSeconds(0);
+  }
+
+  function cancelRecording(): void {
+    cancelledRef.current = true;
+    clearTimer();
+    setNotice({ tone: 'info', text: bn.voice.cancelled });
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+      return;
+    }
+    stopStream();
+    setPhase('idle');
+    setSeconds(0);
+  }
+
+  async function startRecording(consentOverride = false): Promise<void> {
+    if (phase !== 'idle') return;
+    if (!isOnline) {
+      setNotice({ tone: 'error', text: bn.voice.offlineHint });
+      return;
+    }
+    if (!consent && !consentOverride) {
+      setShowConsent(true);
+      return;
+    }
+    if (!window.isSecureContext) {
+      setNotice({ tone: 'error', text: bn.voice.insecure });
+      return;
+    }
+    if (!voiceSupported) {
+      setNotice({ tone: 'error', text: bn.voice.unsupported });
+      return;
+    }
+
+    const mimeType = pickRecorderMimeType();
+    if (!mimeType) {
+      setNotice({ tone: 'error', text: bn.voice.unsupported });
+      return;
+    }
+
+    setPhase('requesting');
+    setNotice(null);
+    setSummary(null);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      streamRef.current = stream;
+
+      const recorder = new MediaRecorder(stream, { mimeType });
+      mediaRecorderRef.current = recorder;
+      chunksRef.current = [];
+      cancelledRef.current = false;
+
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data.size > 0) chunksRef.current.push(event.data);
+      };
+
+      recorder.onstop = () => {
+        clearTimer();
+        stopStream();
+        mediaRecorderRef.current = null;
+        const chunks = chunksRef.current;
+        chunksRef.current = [];
+        if (!mountedRef.current) return;
+        setPhase('idle');
+        setSeconds(0);
+        if (cancelledRef.current) {
+          cancelledRef.current = false;
+          return;
+        }
+        const blob = new Blob(chunks, { type: recorder.mimeType || mimeType });
+        if (blob.size === 0) {
+          setNotice({ tone: 'error', text: bn.voice.empty });
+          return;
+        }
+        if (blob.size > MAX_AUDIO_BYTES) {
+          setNotice({ tone: 'error', text: bn.voice.tooLarge });
+          return;
+        }
+        void uploadAudio(blob, recorder.mimeType || mimeType);
+      };
+
+      recorder.onerror = () => {
+        cancelledRef.current = true;
+        clearTimer();
+        stopStream();
+        if (mountedRef.current) {
+          setPhase('idle');
+          setNotice({ tone: 'error', text: bn.voice.recError });
+        }
+      };
+
+      recorder.start(250);
+      setPhase('recording');
+      setSeconds(0);
+      timerRef.current = window.setInterval(() => {
+        setSeconds((previous) => Math.min(previous + 1, MAX_RECORDING_SECONDS));
+      }, 1000);
+    } catch (error) {
+      stopStream();
+      if (mountedRef.current) {
+        setPhase('idle');
+        setNotice({ tone: 'error', text: microphoneErrorMessage(error) });
+      }
+    }
+  }
+
+  function onTranscriptChange(value: string): void {
+    setTranscript(value);
+    setStaged([]);
+    setUnmapped([]);
+    setConfidence(null);
+    setAlreadySelected([]);
+    setSummary(null);
+    setNotice(null);
+  }
+
+  function applyResult(result: SymptomExtraction, usedLocal: boolean): void {
+    const existing = new Set(selected);
+    const fresh = result.symptoms.filter((id) => !existing.has(id));
+    const already = result.symptoms.filter((id) => existing.has(id));
+    setStaged(fresh);
+    setAlreadySelected(already);
+    setUnmapped(result.unmapped);
+    setConfidence(result.confidence);
+
+    if (usedLocal) {
+      setNotice({
+        tone: 'warning',
+        text: isOnline ? bn.voice.localFallback : bn.voice.offlineLocal,
+      });
+    } else {
+      setNotice(null);
+    }
+
+    if (fresh.length > 0) {
+      setSummary(bn.voice.found(formatBnNumber(fresh.length, 0)));
+    } else if (result.symptoms.length > 0) {
+      setSummary(bn.voice.allAlready);
+    } else {
+      setSummary(bn.voice.none);
+    }
+  }
+
+  async function runExtraction(): Promise<void> {
+    const text = transcript.trim();
+    if (!text) {
+      setNotice({ tone: 'error', text: bn.voice.invalidText });
+      return;
+    }
+    if (text.length > MAX_TEXT_CHARS) {
+      setNotice({ tone: 'error', text: bn.voice.textTooLong });
+      return;
+    }
+
+    setExtracting(true);
+    setStaged([]);
+    setUnmapped([]);
+    setConfidence(null);
+    setAlreadySelected([]);
+    setSummary(null);
+    setNotice(null);
+
+    let result: SymptomExtraction | null = null;
+    let usedLocal = false;
+
+    if (isOnline) {
+      try {
+        const response = await fetch('/api/extract-symptoms', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text }),
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (response.ok) {
+          result = coerceExtraction(await readPayload(response));
+        }
+      } catch {
+        result = null;
+      }
+    }
+
+    if (!result) {
+      result = extractSymptomsLocal(text);
+      usedLocal = true;
+    }
+
+    if (!mountedRef.current) return;
+    applyResult(result, usedLocal);
+    setExtracting(false);
+  }
+
+  function confirmMerge(): void {
+    if (staged.length === 0) return;
+    onMerge(staged);
+    setNotice({
+      tone: 'success',
+      text: bn.voice.merged(formatBnNumber(staged.length, 0)),
+    });
+    setStaged([]);
+    setSummary(null);
+  }
+
+  function addManualSymptom(): void {
+    if (!manualAdd) return;
+    const id = manualAdd;
+    setManualAdd('');
+    if (selected.includes(id) || staged.includes(id)) {
+      setAlreadySelected((previous) =>
+        previous.includes(id) ? previous : [...previous, id],
+      );
+      setSummary(bn.voice.allAlready);
+      return;
+    }
+    setStaged((previous) => [...previous, id]);
+    setSummary(null);
+  }
+
+  const timerText = bn.voice.timer(
+    formatBnNumber(seconds, 0),
+    formatBnNumber(MAX_RECORDING_SECONDS, 0),
+  );
+  const secureContext = typeof window !== 'undefined' && window.isSecureContext;
+  const onlineBadgeClass = isOnline
+    ? 'shrink-0 rounded-full bg-teal-100 px-2 py-1 text-[9px] font-black text-teal-800'
+    : 'shrink-0 rounded-full bg-slate-200 px-2 py-1 text-[9px] font-black text-slate-600';
+
+  return (
+    <section className="surface-card p-4" aria-labelledby="voice-title">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-2.5">
+          <span aria-hidden="true" className="mt-0.5 text-2xl">{bn.voice.emoji}</span>
+          <div className="min-w-0">
+            <h2 id="voice-title" className="text-base font-black text-ink">{bn.voice.title}</h2>
+            <p className="mt-0.5 text-[11px] font-semibold leading-relaxed text-slate-600">
+              {bn.voice.subtitle}
+            </p>
+          </div>
+        </div>
+        <span className={onlineBadgeClass}>
+          {isOnline ? bn.voice.online : bn.voice.offline}
+        </span>
+      </div>
+
+      {!isOnline ? (
+        <p className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-[11px] font-semibold leading-relaxed text-slate-700">
+          {bn.voice.offlineHint}
+        </p>
+      ) : null}
+
+      {!secureContext ? (
+        <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-semibold leading-relaxed text-amber-950">
+          {bn.voice.insecure}
+        </p>
+      ) : !voiceSupported ? (
+        <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-semibold leading-relaxed text-amber-950">
+          {bn.voice.unsupported}
+        </p>
+      ) : null}
+
+      {showConsent && !consent ? (
+        <div className="mt-3 rounded-2xl border border-teal-200 bg-teal-50/80 p-3">
+          <p className="text-xs font-black text-teal-950">{bn.voice.consentTitle}</p>
+          <p className="mt-1 text-[11px] font-semibold leading-relaxed text-teal-900">
+            {bn.voice.consentBody}
+          </p>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                writeJson(CONSENT_KEY, true);
+                setConsent(true);
+                setShowConsent(false);
+                void startRecording(true);
+              }}
+              className="btn-secondary !border-teal-700/30 !bg-teal-700 !text-white"
+            >
+              {bn.voice.consentAccept}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowConsent(false)}
+              className="btn-secondary"
+            >
+              {bn.voice.consentCancel}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {phase === 'recording' ? (
+        <div className="mt-3 rounded-2xl border border-red-200 bg-red-50 p-3">
+          <div className="flex items-center gap-2" role="status" aria-live="polite">
+            <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" />
+            <p className="text-xs font-black text-red-900">{bn.voice.recording}</p>
+            <p className="ml-auto text-[11px] font-bold tabular-nums text-red-800">{timerText}</p>
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button type="button" onClick={stopRecording} className="btn-secondary !border-red-300 !text-red-900">
+              {bn.voice.stop}
+            </button>
+            <button type="button" onClick={cancelRecording} className="btn-secondary">
+              {bn.voice.cancel}
+            </button>
+          </div>
+          <p className="mt-2 text-[10px] font-semibold text-red-800">{bn.voice.maxHint}</p>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => void startRecording()}
+          disabled={!isOnline || !voiceSupported || phase !== 'idle'}
+          aria-busy={phase === 'requesting' || phase === 'uploading'}
+          className="btn-primary mt-3 !min-h-[48px] !text-sm"
+        >
+          <span aria-hidden="true">🎙️</span>
+          {phase === 'requesting'
+            ? bn.voice.requesting
+            : phase === 'uploading'
+              ? bn.voice.uploading
+              : bn.voice.record}
+        </button>
+      )}
+
+      <p className="mt-2 text-[10px] font-semibold leading-relaxed text-slate-500">
+        {bn.voice.maxHint}
+      </p>
+
+      <div className="mt-4 rounded-2xl border border-teal-900/10 bg-teal-50/40 p-3">
+        <label htmlFor="voice-transcript" className="text-xs font-black text-teal-950">
+          {bn.voice.typeLabel}
+        </label>
+        <textarea
+          id="voice-transcript"
+          aria-label={bn.voice.textA11y}
+          value={transcript}
+          onChange={(event) => onTranscriptChange(event.target.value)}
+          maxLength={MAX_TEXT_CHARS}
+          rows={4}
+          placeholder={bn.voice.typePlaceholder}
+          className="mt-2 w-full resize-y rounded-xl border border-teal-900/15 bg-white px-3 py-2.5 text-sm font-semibold leading-relaxed text-ink outline-none placeholder:text-slate-400 focus:border-teal-500 focus:ring-2 focus:ring-teal-200"
+        />
+        <p className="mt-1.5 text-[10px] font-semibold leading-relaxed text-slate-500">
+          {bn.voice.typeHint}
+        </p>
+        <button
+          type="button"
+          onClick={() => void runExtraction()}
+          disabled={extracting || transcript.trim().length === 0}
+          className="btn-primary mt-3 !min-h-[48px] !text-sm"
+        >
+          <span aria-hidden="true">🔎</span>
+          {extracting ? bn.voice.extracting : bn.voice.extract}
+        </button>
+      </div>
+
+      <div aria-live="polite" aria-atomic="true" className="mt-3 space-y-2">
+        {notice ? <p className={noticeClass(notice.tone)}>{notice.text}</p> : null}
+        {summary ? (
+          <p className="rounded-xl border border-teal-200 bg-teal-50 px-3 py-2.5 text-[11px] font-semibold leading-relaxed text-teal-900">
+            {summary}
+          </p>
+        ) : null}
+        {alreadySelected.length > 0 ? (
+          <p className="text-[11px] font-semibold leading-relaxed text-slate-600">
+            {bn.voice.alreadySelected(alreadySelected.map((id) => symptomCopy[id].label).join(', '))}
+          </p>
+        ) : null}
+        {unmapped.length > 0 ? (
+          <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-semibold leading-relaxed text-amber-950">
+            {bn.voice.unmapped(unmapped.join(' · '))}
+          </p>
+        ) : null}
+        {confidence ? (
+          <p className="text-[10px] font-semibold text-slate-500">
+            {bn.voice.confidenceLabel}: {bn.voice.confidence[confidence]}
+          </p>
+        ) : null}
+      </div>
+
+      {staged.length > 0 ? (
+        <div className="mt-3">
+          <div className="flex flex-wrap gap-1.5">
+            {staged.map((id) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setStaged((previous) => previous.filter((item) => item !== id))}
+                aria-label={bn.voice.remove(symptomCopy[id].label)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-teal-700/20 bg-white px-3 text-[11px] font-bold text-teal-900 transition hover:border-red-300 hover:text-red-800"
+              >
+                <span aria-hidden="true">{symptomCopy[id].emoji}</span>
+                {symptomCopy[id].label}
+                <span aria-hidden="true" className="text-slate-400">×</span>
+              </button>
+            ))}
+          </div>
+          <button type="button" onClick={confirmMerge} className="btn-primary mt-3 !min-h-[48px] !text-sm">
+            {bn.voice.confirm}
+          </button>
+        </div>
+      ) : null}
+
+      <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+        <select
+          value={manualAdd}
+          onChange={(event) => {
+            const value = event.target.value;
+            setManualAdd(isSymptomId(value) ? value : '');
+          }}
+          aria-label={bn.voice.addFromList}
+          className="min-h-[46px] flex-1 rounded-2xl border border-teal-900/15 bg-white px-3 text-xs font-bold text-ink outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-200"
+        >
+          <option value="">{bn.voice.addFromList}</option>
+          {SYMPTOM_IDS.map((id) => (
+            <option key={id} value={id}>
+              {symptomCopy[id].label}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          onClick={addManualSymptom}
+          disabled={!manualAdd}
+          className="btn-secondary min-h-[46px] shrink-0 !text-xs"
+        >
+          {bn.voice.add}
+        </button>
+      </div>
+    </section>
+  );
+}
