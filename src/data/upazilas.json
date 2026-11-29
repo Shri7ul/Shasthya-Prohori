@@ -1,0 +1,14 @@
+[
+  { "id": "sylhet-sadar", "district": "sylhet", "nameBn": "সিলেট সদর", "lat": 24.8949, "lng": 91.8687 },
+  { "id": "beanibazar", "district": "sylhet", "nameBn": "বিয়ানীবাজার", "lat": 24.8257, "lng": 91.7867 },
+  { "id": "golapganj", "district": "sylhet", "nameBn": "গোলাপগঞ্জ", "lat": 24.7654, "lng": 91.9605 },
+  { "id": "zakiganj", "district": "sylhet", "nameBn": "জকিগঞ্জ", "lat": 24.8886, "lng": 92.3766 },
+  { "id": "sunamganj-sadar", "district": "sunamganj", "nameBn": "সুনামগঞ্জ সদর", "lat": 25.0658, "lng": 91.395 },
+  { "id": "chhatak", "district": "sunamganj", "nameBn": "ছাতক", "lat": 25.0413, "lng": 91.6663 },
+  { "id": "jagannathpur", "district": "sunamganj", "nameBn": "জগন্নাথপুর", "lat": 24.769, "lng": 91.557 },
+  { "id": "tahirpur", "district": "sunamganj", "nameBn": "তাহিরপুর", "lat": 25.08, "lng": 91.13 },
+  { "id": "dhaka-sadar", "district": "dhaka", "nameBn": "ঢাকা সদর", "lat": 23.8103, "lng": 90.4125 },
+  { "id": "savar", "district": "dhaka", "nameBn": "সাভার", "lat": 23.8583, "lng": 90.2667 },
+  { "id": "dhamrai", "district": "dhaka", "nameBn": "ধামরাই", "lat": 23.9167, "lng": 90.2167 },
+  { "id": "keraniganj", "district": "dhaka", "nameBn": "কেরানীগঞ্জ", "lat": 23.6833, "lng": 90.35 }
+]

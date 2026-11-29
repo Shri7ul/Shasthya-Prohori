@@ -19,6 +19,8 @@
 
 # production
 /build
+/dist
+/dev-dist
 
 # misc
 .DS_Store
@@ -31,8 +33,10 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # local env files
-.env*.local
 .env
+.env*.local
+.env.*
+!.env.example
 
 # vercel
 .vercel
@@ -43,6 +47,7 @@ next-env.d.ts
 
 # cache
 .cache
+.vite
 .eslintcache
 .turbo
 .swc

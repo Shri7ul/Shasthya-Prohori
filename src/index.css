@@ -1,0 +1,105 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply min-h-screen bg-canvas font-sans text-ink antialiased;
+    background-image:
+      radial-gradient(circle at 8% 0%, rgba(45, 212, 191, 0.18), transparent 34rem),
+      radial-gradient(circle at 94% 12%, rgba(56, 189, 248, 0.12), transparent 28rem),
+      linear-gradient(180deg, #f7fcfa 0%, #f1faf7 55%, #f8fbfa 100%);
+    background-attachment: fixed;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button, a, select {
+    @apply focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-teal-300/70 focus-visible:ring-offset-2 focus-visible:ring-offset-canvas;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  ::selection {
+    background: rgba(13, 148, 136, 0.22);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .surface-card {
+    @apply rounded-3xl border border-teal-900/10 bg-white shadow-soft;
+  }
+
+  .btn-primary {
+    @apply inline-flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-teal-700 px-5 py-3 text-base font-bold text-white shadow-lift transition hover:bg-teal-800 active:scale-[0.99] disabled:bg-slate-300 disabled:text-slate-600 disabled:shadow-none;
+  }
+
+  .btn-secondary {
+    @apply inline-flex min-h-[50px] items-center justify-center gap-2 rounded-2xl border-2 border-teal-700/20 bg-white px-4 py-2.5 text-sm font-bold text-teal-900 transition hover:border-teal-700/40 hover:bg-teal-50 active:scale-[0.99];
+  }
+
+  .safe-bottom {
+    padding-bottom: calc(0.9rem + env(safe-area-inset-bottom));
+  }
+
+  .eyebrow {
+    @apply text-xs font-bold uppercase tracking-[0.14em] text-teal-700;
+  }
+}
+
+/* Leaflet adds these classes at runtime, so keep the overrides unlayered. */
+.leaflet-container {
+  font-family: "Noto Sans Bengali", ui-sans-serif, system-ui, sans-serif;
+  background-color: #e4f3ed !important;
+  background-image:
+    linear-gradient(rgba(15, 118, 110, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(15, 118, 110, 0.08) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.leaflet-container .leaflet-tooltip {
+  border: 0;
+  border-radius: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  color: #12332f;
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(15, 118, 110, 0.18);
+}
+
+.leaflet-container .leaflet-tooltip-top::before {
+  border-top-color: white;
+}
+
+.leaflet-container .clinic-map-marker-label {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 900;
+  box-shadow: none !important;
+}
+
+.leaflet-container .clinic-map-marker-label::before {
+  display: none;
+}

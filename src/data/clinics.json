@@ -1,0 +1,167 @@
+[
+  {
+    "id": "demo-sylhet-1",
+    "name": "ডেমো জেলা স্বাস্থ্য হাসপাতাল",
+    "type": "hospital",
+    "district": "sylhet",
+    "lat": 24.9001,
+    "lng": 91.8704,
+    "meds": { "ors": "in_stock", "iv_saline": "in_stock", "paracetamol": "low", "antibiotic": "in_stock" },
+    "updatedAt": "2026-11-27T09:00:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sylhet-2",
+    "name": "ডেমো উপজেলা স্বাস্থ্য কমপ্লেক্স",
+    "type": "clinic",
+    "district": "sylhet",
+    "lat": 24.8292,
+    "lng": 91.7915,
+    "meds": { "ors": "in_stock", "iv_saline": "low", "paracetamol": "in_stock", "antibiotic": "low" },
+    "updatedAt": "2026-11-27T11:30:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sylhet-3",
+    "name": "ডেমো কমিউনিটি ক্লিনিক",
+    "type": "clinic",
+    "district": "sylhet",
+    "lat": 24.7698,
+    "lng": 91.9632,
+    "meds": { "ors": "low", "iv_saline": "out", "paracetamol": "out", "antibiotic": "low" },
+    "updatedAt": "2026-11-26T16:15:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sylhet-4",
+    "name": "ডেমো ফার্মেসি",
+    "type": "pharmacy",
+    "district": "sylhet",
+    "lat": 24.8871,
+    "lng": 92.3719,
+    "meds": { "ors": "in_stock", "iv_saline": "out", "paracetamol": "in_stock", "antibiotic": "in_stock" },
+    "updatedAt": "2026-11-28T08:45:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sylhet-5",
+    "name": "ডেমো মেডিকেল ক্যাম্প",
+    "type": "clinic",
+    "district": "sylhet",
+    "lat": 24.9054,
+    "lng": 91.8498,
+    "meds": { "ors": "in_stock", "iv_saline": "in_stock", "paracetamol": "in_stock", "antibiotic": "low" },
+    "updatedAt": "2026-11-28T07:20:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sunamganj-1",
+    "name": "ডেমো জেলা হাসপাতাল",
+    "type": "hospital",
+    "district": "sunamganj",
+    "lat": 25.0702,
+    "lng": 91.3991,
+    "meds": { "ors": "in_stock", "iv_saline": "low", "paracetamol": "in_stock", "antibiotic": "low" },
+    "updatedAt": "2026-11-27T10:10:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sunamganj-2",
+    "name": "ডেমো উপজেলা স্বাস্থ্য কেন্দ্র",
+    "type": "clinic",
+    "district": "sunamganj",
+    "lat": 25.0468,
+    "lng": 91.6711,
+    "meds": { "ors": "low", "iv_saline": "out", "paracetamol": "low", "antibiotic": "out" },
+    "updatedAt": "2026-11-26T14:00:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sunamganj-3",
+    "name": "ডেমো কমিউনিটি ক্লিনিক",
+    "type": "clinic",
+    "district": "sunamganj",
+    "lat": 24.7735,
+    "lng": 91.5602,
+    "meds": { "ors": "in_stock", "iv_saline": "low", "paracetamol": "out", "antibiotic": "out" },
+    "updatedAt": "2026-11-27T13:25:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sunamganj-4",
+    "name": "ডেমো ফার্মেসি",
+    "type": "pharmacy",
+    "district": "sunamganj",
+    "lat": 25.0834,
+    "lng": 91.1372,
+    "meds": { "ors": "in_stock", "iv_saline": "out", "paracetamol": "in_stock", "antibiotic": "in_stock" },
+    "updatedAt": "2026-11-28T09:05:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-sunamganj-5",
+    "name": "ডেমো মেডিকেল ক্যাম্প",
+    "type": "clinic",
+    "district": "sunamganj",
+    "lat": 25.0611,
+    "lng": 91.4212,
+    "meds": { "ors": "low", "iv_saline": "low", "paracetamol": "in_stock", "antibiotic": "in_stock" },
+    "updatedAt": "2026-11-25T18:40:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-dhaka-1",
+    "name": "ডেমো সিটি হাসপাতাল",
+    "type": "hospital",
+    "district": "dhaka",
+    "lat": 23.8149,
+    "lng": 90.4159,
+    "meds": { "ors": "in_stock", "iv_saline": "in_stock", "paracetamol": "in_stock", "antibiotic": "in_stock" },
+    "updatedAt": "2026-11-28T10:00:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-dhaka-2",
+    "name": "ডেমো উপজেলা স্বাস্থ্য কমপ্লেক্স",
+    "type": "clinic",
+    "district": "dhaka",
+    "lat": 23.8617,
+    "lng": 90.2711,
+    "meds": { "ors": "low", "iv_saline": "in_stock", "paracetamol": "low", "antibiotic": "low" },
+    "updatedAt": "2026-11-27T15:30:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-dhaka-3",
+    "name": "ডেমো কমিউনিটি ক্লিনিক",
+    "type": "clinic",
+    "district": "dhaka",
+    "lat": 23.9181,
+    "lng": 90.2202,
+    "meds": { "ors": "out", "iv_saline": "out", "paracetamol": "in_stock", "antibiotic": "out" },
+    "updatedAt": "2026-11-26T12:10:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-dhaka-4",
+    "name": "ডেমো ফার্মেসি",
+    "type": "pharmacy",
+    "district": "dhaka",
+    "lat": 23.6876,
+    "lng": 90.3544,
+    "meds": { "ors": "in_stock", "iv_saline": "out", "paracetamol": "in_stock", "antibiotic": "in_stock" },
+    "updatedAt": "2026-11-28T08:15:00+06:00",
+    "seed": true
+  },
+  {
+    "id": "demo-dhaka-5",
+    "name": "ডেমো মেডিকেল ক্যাম্প",
+    "type": "clinic",
+    "district": "dhaka",
+    "lat": 23.8067,
+    "lng": 90.4024,
+    "meds": { "ors": "in_stock", "iv_saline": "low", "paracetamol": "in_stock", "antibiotic": "low" },
+    "updatedAt": "2026-11-27T17:50:00+06:00",
+    "seed": true
+  }
+]

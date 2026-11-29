@@ -1,0 +1,5 @@
+{
+  "no_flood": { "floodActive": false, "daysSinceFloodPeak": null, "rain7dMm": 0 },
+  "sylhet_2022_week2": { "floodActive": false, "daysSinceFloodPeak": 10, "rain7dMm": 140 },
+  "active_flood": { "floodActive": true, "daysSinceFloodPeak": 0, "rain7dMm": 180 }
+}

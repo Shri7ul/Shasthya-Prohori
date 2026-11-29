@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="স্বাস্থ্য প্রহরী">
+  <rect width="64" height="64" rx="14" fill="#0f766e"/>
+  <path d="M32 9l18 7v13c0 12-7.6 20.5-18 26-10.4-5.5-18-14-18-26V16l18-7z" fill="#fffdf7"/>
+  <path d="M29 20h6v9h9v6h-9v9h-6v-9h-9v-6h9z" fill="#0d766e"/>
+</svg>
