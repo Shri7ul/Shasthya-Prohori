@@ -14,10 +14,10 @@ export const MAX_AUDIO_BYTES = 1_572_864; // 1.5 MiB
 const MAX_MULTIPART_BYTES = MAX_AUDIO_BYTES + 64 * 1024;
 const TRANSCRIBE_RATE_LIMIT = { limit: 6, windowMs: 60_000 } as const;
 
-const STT_PROMPT =
+export const STT_PROMPT =
   'বাংলা স্বাস্থ্য-লক্ষণ: জ্বর, বমি, পাতলা পায়খানা, মাথাব্যথা, চোখ ব্যথা, গায়ে ব্যথা, র‍্যাশ, পানিশূন্যতা, প্রস্রাব কম, দুর্বল, ঘা, চুলকানি, পুঁজ, ফোলা।';
 
-const MIME_EXTENSIONS: Readonly<Record<string, string>> = {
+export const MIME_EXTENSIONS: Readonly<Record<string, string>> = {
   'audio/webm': 'webm',
   'audio/ogg': 'ogg',
   'audio/mp4': 'mp4',

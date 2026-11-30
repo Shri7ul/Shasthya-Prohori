@@ -7,6 +7,7 @@ import { defineConfig, loadEnv, type Plugin, type ViteDevServer } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 import { handleExtract } from './server/extract';
 import { handleTranscribe } from './server/transcribe';
+import { handleVoiceIntake } from './server/voiceIntake';
 
 const SEED_FILES = ['upazilas', 'clinics', 'scenarios'] as const;
 
@@ -32,10 +33,10 @@ async function readRequestBody(request: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-/** Run the same edge handlers under Vite dev so no second process is needed. */
+/** Run the same serverless handlers under Vite dev so no second process is needed. */
 function localApi(): Plugin {
   return {
-    name: 'local-groq-api',
+    name: 'local-ai-api',
     apply: 'serve',
     configureServer(server: ViteDevServer) {
       server.middlewares.use((request, response, next) => {
@@ -45,7 +46,9 @@ function localApi(): Plugin {
             ? handleTranscribe
             : pathname === '/api/extract-symptoms'
               ? handleExtract
-              : null;
+              : pathname === '/api/voice-intake'
+                ? handleVoiceIntake
+                : null;
         if (!handler) {
           next();
           return;
@@ -92,6 +95,10 @@ export default defineConfig(({ mode }) => {
   if (env.GROQ_API_KEY) process.env.GROQ_API_KEY ??= env.GROQ_API_KEY;
   if (env.GROQ_STT_MODEL) process.env.GROQ_STT_MODEL ??= env.GROQ_STT_MODEL;
   if (env.GROQ_LLM_MODEL) process.env.GROQ_LLM_MODEL ??= env.GROQ_LLM_MODEL;
+  if (env.GEMINI_API_KEY) process.env.GEMINI_API_KEY ??= env.GEMINI_API_KEY;
+  if (env.GEMINI_MODEL) process.env.GEMINI_MODEL ??= env.GEMINI_MODEL;
+  if (env.GEMINI_MODEL_FALLBACK) process.env.GEMINI_MODEL_FALLBACK ??= env.GEMINI_MODEL_FALLBACK;
+  if (env.STT_PROVIDER_ORDER) process.env.STT_PROVIDER_ORDER ??= env.STT_PROVIDER_ORDER;
 
   return {
     server: {

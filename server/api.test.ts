@@ -44,6 +44,26 @@ function extractionResponse(): Response {
   });
 }
 
+function geminiTextResponse(): Response {
+  return mockJson({
+    steps: [
+      {
+        type: 'model_output',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              symptoms: ['fever', 'headache'],
+              unmapped: [],
+              confidence: 'high',
+            }),
+          },
+        ],
+      },
+    ],
+  });
+}
+
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -90,6 +110,41 @@ describe('handleExtract', () => {
       unmapped: [],
       confidence: 'high',
     });
+  });
+
+  it('uses Gemini first for typed-text extraction when configured', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GROQ_API_KEY', 'groq-test-key');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValue(geminiTextResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleExtract(jsonRequest({ text: 'জ্বর আর মাথাব্যথা' }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      symptoms: ['fever', 'headache'],
+      unmapped: [],
+      confidence: 'high',
+    });
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/v1beta/interactions');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to the existing Groq model when Gemini text extraction fails', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GROQ_API_KEY', 'groq-test-key');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 429 }))
+      .mockResolvedValueOnce(extractionResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleExtract(jsonRequest({ text: 'জ্বর আর মাথাব্যথা' }));
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      'https://api.groq.com/openai/v1/chat/completions',
+    );
   });
 
   it('rejects empty text with invalid_input', async () => {

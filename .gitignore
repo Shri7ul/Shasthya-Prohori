@@ -13,6 +13,9 @@
 # testing
 /coverage
 
+# opt-in STT comparison audio, references, and generated results
+/samples/
+
 # next.js
 /.next/
 /out/

@@ -1,5 +1,6 @@
 import { handleExtract } from '../server/extract';
 
-export const config = { runtime: 'edge' };
+// Gemini then Groq needs more than Edge's 25 s first-byte window.
+export const config = { runtime: 'nodejs', maxDuration: 60 };
 
-export default handleExtract;
+export default { fetch: handleExtract };

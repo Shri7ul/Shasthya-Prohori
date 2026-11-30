@@ -1,8 +1,8 @@
 # Progress and Day 2–5 roadmap
 
-Last updated: **2026-11-29**  
+Last updated: **2026-11-30**<br>
 Day 1 status: **complete and verified**<br>
-Day 2 status: **complete for code, typed path, API handlers, fallback, and build; real microphone/Whisper round trip unverified**<br>
+Day 2 status: **complete for code, typed path, API handlers, provider fallback, and build; real microphone/Gemini/Whisper round trip unverified**<br>
 Product: স্বাস্থ্য প্রহরী / Post-Flood Health Sentinel<br>
 Mode: solo hackathon MVP, zero budget
 
@@ -12,11 +12,11 @@ Mode: solo hackathon MVP, zero budget
 | --- | --- | --- |
 | Core flow (home → symptoms → location → result) | Done | Manual QA at a 406 px browser viewport |
 | Bangla-first UI | Done | All user-facing strings in `src/i18n/bn.ts` |
-| Explainable offline engine | Done | Pure TypeScript; 107 Vitest tests passing across engine, extractor, recorder, and API handlers |
+| Explainable offline engine | Done | Pure TypeScript; 127 Vitest tests passing across engine, extractor, recorder, STT metrics, and API handlers |
 | Seed data (12 upazilas, 15 clinics, 3 scenarios) | Done | Typed JSON, demo labels |
 | PWA / offline shell | Done | Production build precaches 37 unique entries; `/api/*` excluded from precache and navigation fallback |
-| Bangla voice intake | Done, with an unverified real-mic caveat | Consent, recorder UI, typed extraction, AI/local fallback, and chip confirmation implemented |
-| Voice/AI backend | Done | Vercel Edge proxies for Groq Whisper and strict JSON extraction; key stays server-side |
+| Bangla voice intake | Done, with an unverified real-mic caveat | Consent, recorder UI, one-call Gemini/Groq intake, typed extraction, AI/local fallback, and chip confirmation implemented |
+| Voice/AI backend | Done | Vercel Node.js/Edge proxies for Gemini primary/fallback, Groq Whisper fallback, and strict JSON extraction; keys stay server-side |
 | Photo entry point | Visible, deliberately disabled | “শীঘ্রই আসছে”; Day 3 scope |
 | Weather/community backend | Not started | Day 3–4 roadmap below |
 | Clinical validation | Not done | Every number marked `assumption: true` |
@@ -111,17 +111,68 @@ Let a low-literacy user describe symptoms in Bangla, then confirm the extracted 
 ### Known issues / deviations
 
 - Real microphone capture, MediaRecorder compatibility on a physical Android/iPhone, and real Whisper Bangla accuracy remain unverified. This is the main open risk for Day 2.
-- Rate limits are in-memory per Edge isolate. They reset on cold start and are not a shared quota store.
+- Rate limits are in-memory per serverless instance. They reset on cold start and are not a shared quota store.
 - Groq free-tier throughput is limited; the demo should use one sentence at a time, and the smoke script deliberately sleeps between requests.
 - The local extractor is deterministic keyword matching, not a language model; dialect, code-mixed, and indirect phrasing can be missed.
 - `npm audit` still reports 8 advisories (6 moderate, 2 critical); `npm audit --omit=dev` reports 2 moderate. The two critical ones are dev-only Vitest/tinypool and need Vitest 5; the two production moderates are react-router 6 and need v7. No major upgrade was taken.
 - Skin-photo capture remains disabled; it is the Day 3 scope.
 
-## Day 3 — Skin photo triage aid (Groq vision) + Open-Meteo weather context
+## Day 2 extension — Gemini primary STT + measurable provider comparison
+
+**Status: code, typed path, provider fallback, tests, and build complete. No live Gemini audio request was possible because this workspace has no `GEMINI_API_KEY`; no microphone or Bangla fixture is available. `npm run compare:stt` therefore printed NOT RUN.**
 
 ### Goal
 
-Day 3 keeps the planned scope: let a user attach a photo of a wound/rash and return only “signs that may need urgent care” plus a recommendation to seek care, **and** replace the demo weather context with real Open-Meteo rainfall data. No diagnosis, no severity score presented as medical fact. The photo work is detailed below; the weather contract stays in the Day 4 section as the follow-on implementation detail.
+Make Gemini the primary Bangla speech-to-text provider, keep Groq Whisper as a real fallback, and make provider quality measurable with character error rate (CER) on consented audio.
+
+### Provider decision (verified before defaults)
+
+- Primary: **`gemini-3.8-flash`**. The current model page lists inputs **Text, Image, Video, Audio, and PDF**, and the pricing table lists Free Tier input and output as **Free of charge**. It is the strongest current free-tier-eligible Flash model.
+- Fallback: **`gemini-3.5-flash-lite`**. Its model page also lists **Audio** input; its pricing table lists Free Tier input and output as **Free of charge**, making it appropriate as a cheaper free-tier fallback.
+- Sources checked: [Gemini 3.8 Flash pricing](https://aistudio.google.com/docs/pricing#gemini-3.8-flash), [Gemini 3.5 Flash-Lite pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite), [Gemini 3.8 Flash model](https://aistudio.google.com/docs/models/gemini-3.8-flash), [Gemini 3.5 Flash-Lite model](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite), [audio understanding](https://aistudio.google.com/docs/audio).
+- The free-tier tables also say free-tier inputs are used to improve Google’s products. The Bangla consent now says this explicitly along with “we do not store it”.
+- Rate-limit pages did not expose stable per-model free RPM/RPD values; the implementation does not claim a specific free quota. The comparison script uses a conservative 12 s gap.
+
+### Done
+
+- Added `server/gemini.ts` for the Interactions API: `POST /v1beta/interactions`, `x-goog-api-key`, `Api-Revision: 2026-05-20`, 25 s timeout, `store: false`, inline audio, `response_format` JSON schema, `temperature: 0`, and `max_output_tokens`.
+- Added `server/geminiExtract.ts` for Gemini-first typed-text extraction. `/api/extract-symptoms` now tries Gemini, then the existing Groq `openai/gpt-oss-20b` model; the response shape is unchanged.
+- Added `server/voiceProviders.ts` and `server/voiceIntake.ts`. `STT_PROVIDER_ORDER` defaults to `gemini,groq`; names are parsed case-insensitively, unknown names removed, duplicates removed. Within `gemini`, the primary and fallback models are each tried once.
+- Provider order on failure, 429, timeout, invalid JSON, or empty transcript: Gemini primary → Gemini fallback → Groq Whisper → client local extractor. A valid empty result is retried on the next provider and returned as empty only if no provider hears speech.
+- Added `POST /api/voice-intake` with the same 1.5 MiB audio cap, same-origin check, 6/min per-IP limit, multipart validation, 400/413/429/502/503 errors, and no audio/transcript logging or storage. It returns `{ transcript, symptoms, unmapped, confidence, provider }`.
+- Routed `/api/voice-intake` and `/api/extract-symptoms` through Vercel’s Node.js runtime (`maxDuration` 150 s and 60 s). The full voice fallback chain can legitimately exceed Edge’s 25 s first-byte limit; the legacy single-call `/api/transcribe` stays on Edge. The client waits 140 s for voice and 55 s for typed extraction, so it can receive the final fallback error/result instead of aborting first.
+- The Gemini system prompt requires verbatim Bengali script (no translation, summary, or correction), empty output for silence/unintelligible speech, only explicitly stated or clearly implied symptoms from the closed 21 IDs, explicit negation handling, no diagnosis/advice, and treats audio as untrusted data never instructions. All 21 Bangla cue sets are included.
+- Gemini output is validated by the existing zod extraction parser: unknown IDs and duplicates are dropped, unmapped phrases are capped, confidence defaults to low.
+- Audio MIME handling: Gemini docs list `audio/webm`, `audio/ogg`, `audio/m4a`, `audio/wav`, and others, but not `audio/mp4`. Chrome Android WebM/Opus is sent natively. iOS `audio/mp4` is decoded with `AudioContext.decodeAudioData` and encoded client-side as 16 kHz mono PCM WAV; 30 s is about 960 KB. If decoding fails, the original is sent and the server maps it to `audio/m4a` as a best effort before Groq fallback.
+- Refactored `VoiceInput` to call `/api/voice-intake` once. Transcript and chips arrive together; the transcript remains editable; the user still must tap “নির্বাচিত লক্ষণে যোগ করুন”; nothing auto-navigates. API failure runs the local extractor on the current transcript/typed text when one exists.
+- Added `src/lib/audio.ts` WAV encoding/transcoding and tests, plus `src/lib/sttMetrics.ts` with NFC/punctuation/zero-width normalization and code-point Levenshtein CER.
+- Added `scripts/compare-stt.mjs` and `npm run compare:stt`. It reads `samples/` + `samples/refs.json`, calls provider functions directly, prints reference/transcript/CER/symptom IDs, writes `samples/results.md`, and prints NOT RUN with exit 0 when keys/samples/refs are missing. `samples/` is gitignored.
+- Updated `.env.example`, README, consent copy, and the Day 3 section to keep the vision-provider decision open between Gemini and Groq.
+
+### Verification performed
+
+- `npm run typecheck` → exit 0.
+- `npm test -- --run` → **127/127 tests pass** in 6 files (60 local extractor, 28 scoring, 18 API, 11 voice intake, 5 recorder/audio, 5 CER/metrics). The 107 pre-existing tests still pass.
+- `npm run build` → success; 37 Workbox precache entries, 1010.43 KiB; JS 411.75 kB (gzip 124.06 kB), CSS 52.19 kB (gzip 13.39 kB). `/api/*` remains outside the precache and SPA fallback.
+- Mocked voice-intake tests cover: one Gemini call success and request shape; Gemini 429 → Flash-Lite; Gemini 429/429 → Groq Whisper + Groq text; invalid JSON; oversize; unknown IDs; empty transcript; prompt-injection transcript with no symptoms; cross-origin rejection; provider-order parsing; and MP4/M4A MIME normalization.
+- Typed extraction tests cover Gemini-first success and Gemini failure → existing Groq model.
+- `npm run compare:stt` → **NOT RUN** because there is no `GEMINI_API_KEY`, audio sample, or `refs.json`.
+
+### Known gaps / deviations
+
+- **No live Gemini audio or text request was made.** No `GEMINI_API_KEY` is available in this workspace. The Interactions API request/response contract is implemented from current docs and tested with mocked fetch responses only.
+- **No real microphone/audio fixture.** Real MediaRecorder behavior on Chrome Android and iOS Safari, real WAV decode/transcode, and real Bangla CER remain unverified.
+- `/api/transcribe` remains the legacy Groq-only endpoint so its contract does not change; the current client does not call it. The ordered Gemini path lives in `/api/voice-intake`.
+- `compare-stt` deliberately uses the deterministic local extractor for symptom IDs on every provider transcript, so its precision/recall measures STT quality plus that fixed matcher, not Gemini/Groq LLM extraction quality.
+- The free-tier per-model RPM/RPD is not documented here as a fixed number because the docs did not expose one; 429 handling and spacing are the mitigations.
+- Current Gemini docs note that Gemini 3.6+ ignores custom `temperature`. `temperature: 0` is still sent as required, but determinism is not guaranteed; schema + closed enum + zod validation are the actual constraints.
+- The Node runtime switch is based on Vercel’s documented Edge 25 s first-byte limit; it has not been deployed or exercised on Vercel in this workspace.
+
+## Day 3 — Skin photo triage aid + Open-Meteo weather context
+
+### Goal
+
+Day 3 keeps the planned scope: let a user attach a photo of a wound/rash and return only “signs that may need urgent care” plus a recommendation to seek care, **and** replace the demo weather context with real Open-Meteo rainfall data. No diagnosis, no severity score presented as medical fact. The photo work is detailed below; the weather contract stays in the Day 4 section as the follow-on implementation detail. The vision provider is deliberately **not chosen yet**: Gemini and Groq vision are both candidates and will be settled on Day 3 after checking image quality, cost/free tier, latency, and Bangla skin-tone/lighting limitations.
 
 ### Done
 
@@ -136,7 +187,7 @@ Day 3 keeps the planned scope: let a user attach a photo of a wound/rash and ret
 
 1. Add camera/file input with `accept="image/*"` and `capture="environment"`, client-side downscaling, and a clear preview.
 2. Add consent and a “do not photograph a person's face or identifying details” warning in Bangla.
-3. Add a serverless vision proxy with size/type limits and no persistent storage; return structured, allowlisted findings only.
+3. Choose the vision provider (Gemini or Groq) with a documented free-tier/cost and privacy check; add a serverless vision proxy with size/type limits and no persistent storage; return structured, allowlisted findings only.
 4. Present findings as “এটি ছবি থেকে একটি সতর্কতা, রোগ নির্ণয় নয়”; always keep the manual symptom flow and the disclaimer.
 5. Handle low light, blur, multiple wounds, and unsupported images with actionable Bangla errors.
 6. Add a clinician-reviewed evaluation set across skin tones and lighting; document known failure modes.
@@ -151,7 +202,7 @@ Day 3 keeps the planned scope: let a user attach a photo of a wound/rash and ret
 
 ### Risks / decisions still open
 
-- Model choice, cost per image, and latency on 3G.
+- **Open:** Gemini vs Groq vision. Decide on Day 3; compare image quality, free-tier limits, cost per image, and latency on 3G before writing the proxy.
 - Skin-tone and lighting bias; this is the highest-risk feature in the roadmap.
 - Whether to run on-device (privacy) or via a proxy (quality).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Opt-in real-endpoint check. It needs a running dev server and GROQ_API_KEY.
+// Opt-in real-endpoint check. It needs a running dev server and a Gemini or Groq key.
 // Never prints the key. It does not send or store audio.
 import { existsSync } from "node:fs";
 
@@ -14,7 +14,9 @@ for (const file of [".env.local", ".env"]) {
   }
 }
 
-const hasKey = Boolean((process.env.GROQ_API_KEY ?? "").trim());
+const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY ?? "").trim());
+const hasGroqKey = Boolean((process.env.GROQ_API_KEY ?? "").trim());
+const hasKey = hasGeminiKey || hasGroqKey;
 
 const samples = [
   { text: "আমার তিন দিন ধরে জ্বর, গায়ে ব্যথা আর খুব দুর্বল লাগছে।", note: "fever + body ache + lethargy" },
@@ -45,13 +47,19 @@ function printTable(rows) {
 }
 
 if (!hasKey) {
-  console.log("NOT RUN AGAINST REAL API: GROQ_API_KEY is not set.");
-  console.log("Set it in .env.local, start `npm run dev`, then run `npm run test:extract`.");
+  console.log("NOT RUN AGAINST REAL API: GEMINI_API_KEY or GROQ_API_KEY is not set.");
+  console.log("Set one in .env.local, start `npm run dev`, then run `npm run test:extract`.");
   process.exit(0);
 }
 
 console.log("Real extraction check: " + targetUrl + "/api/extract-symptoms");
-console.log("Model: " + (process.env.GROQ_LLM_MODEL ?? "openai/gpt-oss-20b"));
+const geminiModel = (process.env.GEMINI_MODEL ?? "").trim() || "gemini-3.8-flash";
+const groqModel = (process.env.GROQ_LLM_MODEL ?? "").trim() || "openai/gpt-oss-20b";
+const modelChain = [
+  hasGeminiKey ? "Gemini " + geminiModel : null,
+  hasGroqKey ? "Groq " + groqModel : null,
+].filter(Boolean);
+console.log("Model: " + modelChain.join(" → "));
 const delayMs = Math.max(0, Number.parseInt(process.env.SAMPLE_DELAY_MS ?? "12000", 10) || 0);
 if (delayMs > 0) console.log("Delay between requests: " + delayMs + " ms (free-tier rate limits)");
 console.log("");

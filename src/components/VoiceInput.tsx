@@ -17,6 +17,8 @@ import {
   fileExtensionForMime,
   isVoiceRecordingSupported,
   pickRecorderMimeType,
+  shouldTranscodeForGemini,
+  transcodeToWav16k,
 } from '../lib/audio';
 import { readJson, writeJson } from '../lib/storage';
 
@@ -47,10 +49,23 @@ function apiErrorCode(value: unknown): string | null {
   return error.code;
 }
 
-function transcriptFrom(value: unknown): string | null {
-  if (!isRecord(value) || typeof value.text !== 'string') return null;
-  const text = value.text.trim();
-  return text.length > 0 ? text : null;
+interface VoiceResult {
+  readonly transcript: string;
+  readonly extraction: SymptomExtraction;
+}
+
+function voiceResultFrom(value: unknown): VoiceResult | null {
+  if (!isRecord(value) || typeof value.transcript !== 'string') return null;
+  const transcript = value.transcript.trim();
+  if (!transcript) {
+    return {
+      transcript: '',
+      extraction: { symptoms: [], unmapped: [], confidence: 'low' },
+    };
+  }
+  const extraction = coerceExtraction(value);
+  if (!extraction) return null;
+  return { transcript, extraction };
 }
 
 async function readPayload(response: Response): Promise<unknown> {
@@ -169,44 +184,75 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     stopRecording();
   }, [phase, seconds]);
 
+  function fallbackFromTranscript(): boolean {
+    const text = transcript.trim().slice(0, MAX_TEXT_CHARS);
+    if (!text) return false;
+    applyResult(extractSymptomsLocal(text), true);
+    return true;
+  }
+
   async function uploadAudio(blob: Blob, mimeType: string): Promise<void> {
     setPhase('uploading');
+    let uploadBlob = blob;
+    let uploadMime = mimeType;
+
+    if (shouldTranscodeForGemini(mimeType)) {
+      setNotice({ tone: 'info', text: bn.voice.preparing });
+      try {
+        const wav = await transcodeToWav16k(blob);
+        if (wav.size > 0 && wav.size <= MAX_AUDIO_BYTES) {
+          uploadBlob = wav;
+          uploadMime = 'audio/wav';
+        }
+      } catch {
+        // Keep the original; the server maps M4A and can fall back to Groq.
+      }
+    }
+
+    if (!mountedRef.current) return;
     setNotice({ tone: 'info', text: bn.voice.uploading });
     try {
       const form = new FormData();
-      form.append('audio', blob, 'voice.' + fileExtensionForMime(mimeType));
-      const response = await fetch('/api/transcribe', {
+      form.append('audio', uploadBlob, 'voice.' + fileExtensionForMime(uploadMime));
+      const response = await fetch('/api/voice-intake', {
         method: 'POST',
         body: form,
-        signal: AbortSignal.timeout(45_000),
+        // Worst case is 5 upstream calls × 25 s; the Node function allows 150 s.
+        signal: AbortSignal.timeout(140_000),
       });
       const payload = await readPayload(response);
       if (!mountedRef.current) return;
       if (!response.ok) {
-        setNotice({ tone: 'error', text: messageForApiCode(apiErrorCode(payload)) });
+        if (!fallbackFromTranscript()) {
+          setNotice({ tone: 'error', text: messageForApiCode(apiErrorCode(payload)) });
+        }
         return;
       }
-      const text = transcriptFrom(payload);
-      if (!text) {
-        setNotice({ tone: 'error', text: bn.voice.upstream });
+
+      const result = voiceResultFrom(payload);
+      if (!result) {
+        if (!fallbackFromTranscript()) {
+          setNotice({ tone: 'error', text: bn.voice.upstream });
+        }
         return;
       }
-      const clipped = text.length > MAX_TEXT_CHARS ? text.slice(0, MAX_TEXT_CHARS) : text;
+
+      const clipped =
+        result.transcript.length > MAX_TEXT_CHARS
+          ? result.transcript.slice(0, MAX_TEXT_CHARS)
+          : result.transcript;
       setTranscript(clipped);
-      setStaged([]);
-      setUnmapped([]);
-      setConfidence(null);
-      setAlreadySelected([]);
-      setSummary(null);
-      setNotice({
-        tone: 'success',
-        text: clipped.length < text.length
-          ? bn.voice.transcribed + ' ' + bn.voice.textTrimmed
-          : bn.voice.transcribed,
-      });
+      applyResult(result.extraction, false);
+      if (!clipped) {
+        setNotice({ tone: 'warning', text: bn.voice.noSpeech });
+      } else {
+        setNotice({ tone: 'success', text: bn.voice.intakeDone });
+      }
     } catch {
       if (mountedRef.current) {
-        setNotice({ tone: 'error', text: bn.voice.upstream });
+        if (!fallbackFromTranscript()) {
+          setNotice({ tone: 'error', text: bn.voice.upstream });
+        }
       }
     } finally {
       if (mountedRef.current) setPhase('idle');
@@ -400,7 +446,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ text }),
-          signal: AbortSignal.timeout(25_000),
+          signal: AbortSignal.timeout(55_000),
         });
         if (response.ok) {
           result = coerceExtraction(await readPayload(response));
