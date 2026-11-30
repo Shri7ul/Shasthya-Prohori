@@ -6,6 +6,10 @@ export type ApiErrorCode =
   | 'method_not_allowed'
   | 'not_configured'
   | 'upstream_error'
+  | 'provider_error'
+  | 'empty_transcript'
+  | 'output_invalid'
+  | 'blocked'
   | 'internal_error';
 
 const JSON_HEADERS: Readonly<Record<string, string>> = {

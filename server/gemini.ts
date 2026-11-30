@@ -9,20 +9,59 @@ export const DEFAULT_GEMINI_MODEL_FALLBACK = 'gemini-3.5-flash-lite';
 
 export type GeminiThinkingLevel = 'MINIMAL' | 'LOW';
 
+export type GeminiErrorKind =
+  | 'empty_candidate'
+  | 'blocked'
+  | 'max_tokens'
+  | 'truncated_json'
+  | 'invalid_json'
+  | 'http_error'
+  | 'rate_limited'
+  | 'timeout'
+  | 'network'
+  | 'provider_error';
+
+export interface GeminiCallMeta {
+  readonly httpStatus: number | null;
+  readonly finishReason: string | null;
+  readonly promptBlockReason: string | null;
+  readonly outputTokens: number | null;
+  readonly thinkingTokens: number | null;
+}
+
+export interface GeminiDetailedResult {
+  readonly data: unknown;
+  readonly meta: GeminiCallMeta;
+}
+
 export class GeminiRequestError extends Error {
   readonly status: number;
   readonly retryAfter: string | null;
+  readonly meta: GeminiCallMeta | null;
+  readonly kind: GeminiErrorKind;
 
-  constructor(status: number, message: string, retryAfter: string | null = null) {
+  constructor(
+    status: number,
+    message: string,
+    retryAfter: string | null = null,
+    meta: GeminiCallMeta | null = null,
+    kind: GeminiErrorKind = 'provider_error',
+  ) {
     super(message);
     this.name = 'GeminiRequestError';
     this.status = status;
     this.retryAfter = retryAfter;
+    this.meta = meta;
+    this.kind = kind;
   }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function numeric(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 export function geminiEndpoint(model: string): string {
@@ -87,13 +126,52 @@ function outputText(payload: unknown): string {
   return textFromParts(candidate.content.parts);
 }
 
-/** Calls the stable generateContent REST endpoint and returns parsed JSON. */
-export async function geminiGenerateJson(
+function responseMeta(payload: unknown, httpStatus: number): GeminiCallMeta {
+  const candidate =
+    isRecord(payload) && Array.isArray(payload.candidates)
+      ? payload.candidates[0]
+      : null;
+  const promptFeedback =
+    isRecord(payload) && isRecord(payload.promptFeedback)
+      ? payload.promptFeedback
+      : null;
+  const usageMetadata =
+    isRecord(payload) && isRecord(payload.usageMetadata)
+      ? payload.usageMetadata
+      : null;
+
+  return {
+    httpStatus,
+    finishReason:
+      isRecord(candidate) && typeof candidate.finishReason === 'string'
+        ? candidate.finishReason
+        : null,
+    promptBlockReason:
+      promptFeedback && typeof promptFeedback.blockReason === 'string'
+        ? promptFeedback.blockReason
+        : null,
+    outputTokens: usageMetadata ? numeric(usageMetadata.candidatesTokenCount) : null,
+    thinkingTokens: usageMetadata ? numeric(usageMetadata.thoughtsTokenCount) : null,
+  };
+}
+
+function isBlockedFinish(reason: string | null): boolean {
+  return (
+    reason === 'SAFETY' ||
+    reason === 'RECITATION' ||
+    reason === 'BLOCKLIST' ||
+    reason === 'PROHIBITED_CONTENT' ||
+    reason === 'SPII'
+  );
+}
+
+/** Calls generateContent and returns both parsed JSON and non-content metadata. */
+export async function geminiGenerateJsonDetailed(
   apiKey: string,
   model: string,
   body: Record<string, unknown>,
   timeoutMs = GEMINI_DEFAULT_TIMEOUT_MS,
-): Promise<unknown> {
+): Promise<GeminiDetailedResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
   const requestBody = withMinimumThinking(body, model);
@@ -111,9 +189,21 @@ export async function geminiGenerateJson(
     });
   } catch {
     if (controller.signal.aborted) {
-      throw new GeminiRequestError(504, 'Gemini request timed out.');
+      throw new GeminiRequestError(
+        504,
+        'Gemini request timed out.',
+        null,
+        null,
+        'timeout',
+      );
     }
-    throw new GeminiRequestError(502, 'Gemini request failed.');
+    throw new GeminiRequestError(
+      502,
+      'Gemini request failed.',
+      null,
+      null,
+      'network',
+    );
   } finally {
     clearTimeout(timeout);
   }
@@ -123,23 +213,31 @@ export async function geminiGenerateJson(
       response.status,
       'Gemini request failed.',
       response.headers.get('retry-after'),
+      responseMeta(null, response.status),
+      response.status === 429 ? 'rate_limited' : 'http_error',
     );
   }
 
   const payload: unknown = await response.json().catch(() => null);
+  const meta = responseMeta(payload, response.status);
   const text = outputText(payload).trim();
   if (!text) {
-    const candidate = isRecord(payload) && Array.isArray(payload.candidates)
-      ? payload.candidates[0]
-      : null;
-    const finishReason = isRecord(candidate) && typeof candidate.finishReason === 'string'
-      ? candidate.finishReason
-      : '';
+    const kind: GeminiErrorKind =
+      meta.promptBlockReason || isBlockedFinish(meta.finishReason)
+        ? 'blocked'
+        : meta.finishReason === 'MAX_TOKENS'
+          ? 'max_tokens'
+          : 'empty_candidate';
     throw new GeminiRequestError(
       502,
-      finishReason === 'MAX_TOKENS'
+      kind === 'max_tokens'
         ? 'Gemini output was truncated.'
-        : 'Gemini returned no text.',
+        : kind === 'blocked'
+          ? 'Gemini blocked the response.'
+          : 'Gemini returned no text.',
+      null,
+      meta,
+      kind,
     );
   }
 
@@ -148,8 +246,29 @@ export async function geminiGenerateJson(
     .replace(/\s*```$/, '')
     .trim();
   try {
-    return JSON.parse(unfenced);
+    return { data: JSON.parse(unfenced), meta };
   } catch {
-    throw new GeminiRequestError(502, 'Gemini returned invalid JSON.');
+    const kind: GeminiErrorKind =
+      meta.finishReason === 'MAX_TOKENS' ? 'truncated_json' : 'invalid_json';
+    throw new GeminiRequestError(
+      502,
+      kind === 'truncated_json'
+        ? 'Gemini output was truncated before valid JSON.'
+        : 'Gemini returned invalid JSON.',
+      null,
+      meta,
+      kind,
+    );
   }
+}
+
+/** Calls the stable generateContent REST endpoint and returns parsed JSON. */
+export async function geminiGenerateJson(
+  apiKey: string,
+  model: string,
+  body: Record<string, unknown>,
+  timeoutMs = GEMINI_DEFAULT_TIMEOUT_MS,
+): Promise<unknown> {
+  const result = await geminiGenerateJsonDetailed(apiKey, model, body, timeoutMs);
+  return result.data;
 }

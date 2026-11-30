@@ -25,6 +25,9 @@ import { readJson, writeJson } from '../lib/storage';
 const CONSENT_KEY = 'shasthya-prohori.voice-consent.v1';
 const MAX_TEXT_CHARS = 1000;
 const REQUEST_TIMEOUT_MS = 40_000;
+const MIN_RECORDING_MS = 3_000;
+const STOP_TAIL_MS = 300;
+const VOICE_DEBUG = import.meta.env.DEV;
 
 type Phase = 'idle' | 'requesting' | 'recording' | 'uploading';
 type NoticeTone = 'info' | 'success' | 'warning' | 'error';
@@ -86,7 +89,17 @@ function messageForApiCode(code: string | null): string {
   if (code === 'too_large') return bn.voice.tooLarge;
   if (code === 'rate_limited') return bn.voice.rateLimited;
   if (code === 'not_configured') return bn.voice.notConfigured;
+  if (code === 'empty_transcript') return bn.voice.emptyTranscript;
+  if (code === 'output_invalid') return bn.voice.outputInvalid;
+  if (code === 'blocked') return bn.voice.blocked;
+  if (code === 'provider_error') return bn.voice.providerError;
   return bn.voice.upstream;
+}
+
+function logVoiceDebug(value: unknown): void {
+  if (!VOICE_DEBUG || !isRecord(value) || !isRecord(value.debug)) return;
+  // Server diagnostics contain metadata only, never transcript or audio content.
+  console.debug('[voice-intake] diagnostics', value.debug);
 }
 
 function microphoneErrorMessage(error: unknown): string {
@@ -138,6 +151,9 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const stopTimerRef = useRef<number | null>(null);
+  const startedAtRef = useRef<number | null>(null);
+  const recordedMsRef = useRef<number | null>(null);
   const cancelledRef = useRef(false);
   const processingAbortRef = useRef<AbortController | null>(null);
   const processingCancelledRef = useRef(false);
@@ -148,6 +164,13 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+  }
+
+  function clearStopTimer(): void {
+    if (stopTimerRef.current !== null) {
+      window.clearTimeout(stopTimerRef.current);
+      stopTimerRef.current = null;
     }
   }
 
@@ -180,6 +203,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       extractionCancelledRef.current = true;
       extractionAbortRef.current?.abort();
       clearTimer();
+      clearStopTimer();
       const recorder = mediaRecorderRef.current;
       if (recorder && recorder.state !== 'inactive') {
         try {
@@ -213,7 +237,11 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     setNotice({ tone: 'info', text: bn.voice.processingCancelled });
   }
 
-  async function uploadAudio(blob: Blob, mimeType: string): Promise<void> {
+  async function uploadAudio(
+    blob: Blob,
+    mimeType: string,
+    recordedMs: number | null,
+  ): Promise<void> {
     setPhase('uploading');
     processingCancelledRef.current = false;
     const controller = new AbortController();
@@ -242,20 +270,26 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       setNotice({ tone: 'info', text: bn.voice.findingSymptoms });
       const form = new FormData();
       form.append('audio', uploadBlob, 'voice.' + fileExtensionForMime(uploadMime));
+      if (recordedMs !== null) form.append('durationMs', String(recordedMs));
+      const headers: Record<string, string> = { accept: 'application/json' };
+      if (VOICE_DEBUG) headers['x-voice-debug'] = '1';
       const response = await fetch('/api/voice-intake', {
         method: 'POST',
         body: form,
-        headers: { accept: 'application/json' },
+        headers,
         signal: controller.signal,
       });
       const payload = await readPayload(response);
+      logVoiceDebug(payload);
       if (!mountedRef.current || processingCancelledRef.current) return;
       if (!response.ok) {
         const partial = partialTranscriptFrom(payload);
         if (partial) {
           fallbackFromTranscript(partial);
           setNotice({ tone: 'warning', text: bn.voice.partialTranscript });
-        } else if (!fallbackFromTranscript()) {
+        } else {
+          // A structured error is definitive: show its own copy instead of
+          // silently reusing an older transcript from the text box.
           setNotice({ tone: 'error', text: messageForApiCode(apiErrorCode(payload)) });
         }
         return;
@@ -267,7 +301,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         if (partial) {
           fallbackFromTranscript(partial);
           setNotice({ tone: 'warning', text: bn.voice.partialTranscript });
-        } else if (!fallbackFromTranscript()) {
+        } else {
           setNotice({ tone: 'error', text: bn.voice.upstream });
         }
         return;
@@ -280,7 +314,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       setTranscript(clipped);
       applyResult(result.extraction, false);
       if (!clipped) {
-        setNotice({ tone: 'warning', text: bn.voice.noSpeech });
+        setNotice({ tone: 'warning', text: bn.voice.emptyTranscript });
       } else {
         setNotice({ tone: 'success', text: bn.voice.intakeDone });
       }
@@ -312,18 +346,36 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   function stopRecording(): void {
     clearTimer();
     const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== 'inactive') {
+    if (!recorder || recorder.state === 'inactive') {
+      stopStream();
+      setPhase('idle');
+      setSeconds(0);
+      return;
+    }
+    if (stopTimerRef.current !== null) return;
+
+    const startedAt = startedAtRef.current;
+    const elapsedMs = startedAt === null ? seconds * 1000 : Date.now() - startedAt;
+    if (elapsedMs < MIN_RECORDING_MS) {
+      cancelledRef.current = true;
+      setNotice({ tone: 'warning', text: bn.voice.tooShort });
       recorder.stop();
       return;
     }
-    stopStream();
-    setPhase('idle');
-    setSeconds(0);
+
+    recordedMsRef.current = elapsedMs + STOP_TAIL_MS;
+    // Keep capturing briefly after the stop tap so the final syllable is not cut.
+    stopTimerRef.current = window.setTimeout(() => {
+      stopTimerRef.current = null;
+      if (recorder.state !== 'inactive') recorder.stop();
+    }, STOP_TAIL_MS);
   }
 
   function cancelRecording(): void {
     cancelledRef.current = true;
     clearTimer();
+    clearStopTimer();
+    recordedMsRef.current = null;
     setNotice({ tone: 'info', text: bn.voice.cancelled });
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
@@ -383,8 +435,12 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
 
       recorder.onstop = () => {
         clearTimer();
+        clearStopTimer();
         stopStream();
         mediaRecorderRef.current = null;
+        startedAtRef.current = null;
+        const recordedMs = recordedMsRef.current;
+        recordedMsRef.current = null;
         const chunks = chunksRef.current;
         chunksRef.current = [];
         if (!mountedRef.current) return;
@@ -403,12 +459,15 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
           setNotice({ tone: 'error', text: bn.voice.tooLarge });
           return;
         }
-        void uploadAudio(blob, recorder.mimeType || mimeType);
+        void uploadAudio(blob, recorder.mimeType || mimeType, recordedMs);
       };
 
       recorder.onerror = () => {
         cancelledRef.current = true;
         clearTimer();
+        clearStopTimer();
+        startedAtRef.current = null;
+        recordedMsRef.current = null;
         stopStream();
         if (mountedRef.current) {
           setPhase('idle');
@@ -416,6 +475,8 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         }
       };
 
+      startedAtRef.current = Date.now();
+      recordedMsRef.current = null;
       recorder.start(250);
       setPhase('recording');
       setSeconds(0);
@@ -423,6 +484,9 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         setSeconds((previous) => Math.min(previous + 1, MAX_RECORDING_SECONDS));
       }, 1000);
     } catch (error) {
+      clearStopTimer();
+      startedAtRef.current = null;
+      recordedMsRef.current = null;
       stopStream();
       if (mountedRef.current) {
         setPhase('idle');
@@ -665,7 +729,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       )}
 
       <p className="mt-2 text-[10px] font-semibold leading-relaxed text-slate-500">
-        {bn.voice.maxHint}
+        {bn.voice.minHint}
       </p>
 
       <div className="mt-4 rounded-2xl border border-teal-900/10 bg-teal-50/40 p-3">

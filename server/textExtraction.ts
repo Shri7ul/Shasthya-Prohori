@@ -15,6 +15,11 @@ import {
 } from './extraction';
 import { envValue } from './http';
 import { ProviderError } from './providerError';
+import {
+  safeObserve,
+  type VoiceAttemptObserver,
+  type VoiceErrorKind,
+} from './voiceDiagnostics';
 
 export const DEFAULT_GROQ_LLM_MODEL = 'openai/gpt-oss-20b';
 
@@ -29,10 +34,22 @@ function asProviderError(error: unknown): ProviderError {
       'Gemini extraction failed.',
       error.status === 429,
       error.retryAfter,
+      null,
+      error.kind,
+      error.meta?.httpStatus ?? null,
     );
   }
   if (error instanceof ProviderError) return error;
   return new ProviderError('Text extraction provider failed.');
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  );
 }
 
 export async function groqExtractSymptoms(
@@ -40,7 +57,28 @@ export async function groqExtractSymptoms(
   apiKey: string,
   model: string,
   timeoutMs = GROQ_TIMEOUT_MS,
+  observe?: VoiceAttemptObserver,
 ): Promise<SymptomExtraction> {
+  const started = Date.now();
+  let httpStatus: number | null = null;
+  let finishReason: string | null = null;
+  let outputTokens: number | null = null;
+
+  const emit = (ok: boolean, errorKind: VoiceErrorKind): void => {
+    safeObserve(observe, {
+      provider: 'groq',
+      model,
+      ok,
+      httpStatus,
+      finishReason,
+      promptBlockReason: null,
+      outputTokens,
+      thinkingTokens: null,
+      errorKind,
+      ms: Date.now() - started,
+    });
+  };
+
   const upstreamBody = {
     model,
     temperature: 0,
@@ -74,35 +112,74 @@ export async function groqExtractSymptoms(
       apiKey,
       timeoutMs,
     );
-  } catch {
-    throw new ProviderError('Groq extraction request failed.');
+  } catch (error) {
+    const kind: VoiceErrorKind = isAbortError(error) ? 'timeout' : 'network';
+    emit(false, kind);
+    throw new ProviderError('Groq extraction request failed.', false, null, null, kind);
   }
+  httpStatus = upstream.status;
 
   if (upstream.status === 429) {
+    emit(false, 'rate_limited');
     throw new ProviderError(
       'Groq extraction is rate limited.',
       true,
       upstream.headers.get('retry-after'),
+      null,
+      'rate_limited',
+      upstream.status,
     );
   }
-  if (!upstream.ok) throw new ProviderError('Groq extraction failed.');
+  if (!upstream.ok) {
+    emit(false, 'http_error');
+    throw new ProviderError(
+      'Groq extraction failed.',
+      false,
+      null,
+      null,
+      'http_error',
+      upstream.status,
+    );
+  }
 
   const payload: unknown = await upstream.json().catch(() => null);
   const content = groqChatContent(payload);
-  if (!content) throw new ProviderError('Groq extraction returned empty content.');
+  if (isRecord(payload) && Array.isArray(payload.choices)) {
+    const choice = payload.choices[0];
+    if (isRecord(choice) && typeof choice.finish_reason === 'string') {
+      finishReason = choice.finish_reason;
+    }
+    if (isRecord(payload.usage) && typeof payload.usage.completion_tokens === 'number') {
+      outputTokens = payload.usage.completion_tokens;
+    }
+  }
+  if (!content) {
+    const kind: VoiceErrorKind = finishReason === 'length' ? 'max_tokens' : 'empty_candidate';
+    emit(false, kind);
+    throw new ProviderError('Groq extraction returned empty content.', false, null, null, kind);
+  }
 
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(content);
   } catch {
-    throw new ProviderError('Groq extraction returned invalid JSON.');
+    const kind: VoiceErrorKind = finishReason === 'length' ? 'truncated_json' : 'invalid_json';
+    emit(false, kind);
+    throw new ProviderError('Groq extraction returned invalid JSON.', false, null, null, kind);
   }
 
   try {
-    return parseExtraction(parsedJson);
+    const result = parseExtraction(parsedJson);
+    emit(true, 'ok');
+    return result;
   } catch {
+    emit(false, 'invalid_fields');
     throw new ProviderError('Groq extraction returned an invalid result.');
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export async function extractSymptomsFromText(
@@ -144,6 +221,9 @@ export async function extractSymptomsFromText(
           'Text extraction providers failed.',
           Boolean(geminiFailure?.rateLimited) || groqFailure.rateLimited,
           geminiFailure?.retryAfter ?? groqFailure.retryAfter,
+          null,
+          groqFailure.kind,
+          groqFailure.httpStatus,
         );
       }
     }
@@ -154,6 +234,9 @@ export async function extractSymptomsFromText(
       'Text extraction providers failed.',
       geminiFailure.rateLimited,
       geminiFailure.retryAfter,
+      null,
+      geminiFailure.kind,
+      geminiFailure.httpStatus,
     );
   }
   throw new ProviderError('Text extraction providers failed.');

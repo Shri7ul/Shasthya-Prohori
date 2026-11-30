@@ -15,9 +15,11 @@ function voiceRequest(
   bytes = new Uint8Array([1, 2, 3, 4]),
   mime = 'audio/webm',
   headers?: HeadersInit,
+  durationMs?: number,
 ): Request {
   const form = new FormData();
   form.append('audio', new File([bytes], 'voice.webm', { type: mime }));
+  if (durationMs !== undefined) form.append('durationMs', String(durationMs));
   return new Request('https://example.test/api/voice-intake', {
     method: 'POST',
     headers,
@@ -65,6 +67,7 @@ async function errorCode(response: Response): Promise<string> {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   resetRateLimits();
@@ -135,7 +138,7 @@ describe('handleVoiceIntake', () => {
     expect(body.systemInstruction.parts[0]?.text).toContain('untrusted data');
     expect(body.generationConfig.responseMimeType).toBe('application/json');
     expect(body.generationConfig.responseSchema).toBeTruthy();
-    expect(body.generationConfig.maxOutputTokens).toBe(2048);
+    expect(body.generationConfig.maxOutputTokens).toBe(8192);
     expect(body.generationConfig.thinkingConfig.thinkingLevel).toBe('LOW');
     expect(body).not.toHaveProperty('model');
     expect(body).not.toHaveProperty('store');
@@ -199,7 +202,7 @@ describe('handleVoiceIntake', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
-  it('returns upstream_error when both Gemini replies contain invalid JSON', async () => {
+  it('returns output_invalid when both Gemini replies contain invalid JSON', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock
@@ -209,7 +212,7 @@ describe('handleVoiceIntake', () => {
 
     const response = await handleVoiceIntake(voiceRequest());
     expect(response.status).toBe(502);
-    expect(await errorCode(response)).toBe('upstream_error');
+    expect(await errorCode(response)).toBe('output_invalid');
   });
 
   it('keeps a partial transcript even when the next model returns empty speech', async () => {
@@ -284,22 +287,193 @@ describe('handleVoiceIntake', () => {
     expect(body.symptoms).toEqual(['fever', 'low_urine']);
   });
 
-  it('returns an empty transcript and no symptoms for silence', async () => {
+  it('returns empty_transcript for silence instead of a successful empty result', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     const empty = { transcript: '', symptoms: ['fever'], unmapped: [], confidence: 'high' };
     const fetchMock = vi.fn<typeof fetch>();
-    fetchMock.mockResolvedValueOnce(geminiReply(empty)).mockResolvedValueOnce(geminiReply(empty));
+    fetchMock.mockResolvedValueOnce(geminiReply(empty));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(422);
+    expect(await errorCode(response)).toBe('empty_transcript');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries an empty Gemini transcript once with Groq, skipping the Gemini fallback model', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GROQ_API_KEY', 'groq-test-key');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(
+        geminiReply({ transcript: '', symptoms: [], unmapped: [], confidence: 'low' }),
+      )
+      .mockResolvedValueOnce(groqTranscript('জ্বর ও বমি'))
+      .mockResolvedValueOnce(groqExtraction(['fever', 'nausea']));
     vi.stubGlobal('fetch', fetchMock);
 
     const response = await handleVoiceIntake(voiceRequest());
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
-      transcript: '',
-      symptoms: [],
-      unmapped: [],
-      confidence: 'low',
-      provider: 'gemini:gemini-3.5-flash-lite',
+    const body = (await response.json()) as { provider: string; transcript: string };
+    expect(body.provider).toBe('groq:whisper-large-v3');
+    expect(body.transcript).toBe('জ্বর ও বমি');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('gemini-3.8-flash');
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      'https://api.groq.com/openai/v1/audio/transcriptions',
+    );
+    expect(String(fetchMock.mock.calls[2]?.[0])).toBe(
+      'https://api.groq.com/openai/v1/chat/completions',
+    );
+  });
+
+  it('captures MAX_TOKENS thinking usage in dev-only diagnostics', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValue(
+      mockJson({
+        candidates: [{ content: { parts: [] }, finishReason: 'MAX_TOKENS' }],
+        usageMetadata: { candidatesTokenCount: 0, thoughtsTokenCount: 8192 },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest(undefined, undefined, undefined, 3300));
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as {
+      error: { code: string };
+      debug: {
+        attempts: Array<Record<string, unknown>>;
+        audioBytes: number;
+        audioMime: string;
+        durationMsClient: number | null;
+      };
+    };
+    expect(body.error.code).toBe('output_invalid');
+    expect(body.debug.audioBytes).toBe(4);
+    expect(body.debug.audioMime).toBe('audio/webm');
+    expect(body.debug.durationMsClient).toBe(3300);
+    expect(body.debug.attempts[0]).toMatchObject({
+      provider: 'gemini',
+      model: 'gemini-3.8-flash',
+      ok: false,
+      httpStatus: 200,
+      finishReason: 'MAX_TOKENS',
+      promptBlockReason: null,
+      outputTokens: 0,
+      thinkingTokens: 8192,
+      errorKind: 'max_tokens',
     });
+  });
+
+  it('captures a prompt block as a distinct blocked result', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValue(
+      mockJson({ candidates: [], promptFeedback: { blockReason: 'SAFETY' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(422);
+    const body = (await response.json()) as {
+      error: { code: string };
+      debug: { attempts: Array<Record<string, unknown>> };
+    };
+    expect(body.error.code).toBe('blocked');
+    expect(body.debug.attempts[0]).toMatchObject({
+      finishReason: null,
+      promptBlockReason: 'SAFETY',
+      errorKind: 'blocked',
+    });
+  });
+
+  it('captures an empty candidate explicitly and returns empty_transcript', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValue(mockJson({ candidates: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(422);
+    const body = (await response.json()) as {
+      error: { code: string };
+      debug: { attempts: Array<Record<string, unknown>> };
+    };
+    expect(body.error.code).toBe('empty_transcript');
+    expect(body.debug.attempts[0]).toMatchObject({
+      finishReason: null,
+      errorKind: 'empty_candidate',
+    });
+  });
+
+  it('keeps transcript text out of debug payloads and console attempt lines', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const secret = 'গোপন লক্ষণ';
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValue(
+      mockJson({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    transcript: secret,
+                    symptoms: ['fever'],
+                    unmapped: [],
+                    confidence: 'high',
+                  }),
+                },
+              ],
+            },
+            finishReason: 'STOP',
+          },
+        ],
+        usageMetadata: { candidatesTokenCount: 42, thoughtsTokenCount: 7 },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(
+      voiceRequest(undefined, undefined, { 'x-voice-debug': '1' }),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { debug: unknown; transcript: string };
+    expect(body.transcript).toBe(secret);
+    expect(JSON.stringify(body.debug)).not.toContain(secret);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
+    expect(log).toHaveBeenCalledTimes(1);
+    log.mockRestore();
+  });
+
+  it('does not expose debug data when the server is in production', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValue(
+      geminiReply({
+        transcript: 'জ্বর',
+        symptoms: ['fever'],
+        unmapped: [],
+        confidence: 'high',
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(
+      voiceRequest(undefined, undefined, { 'x-voice-debug': '1' }),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).not.toHaveProperty('debug');
   });
 
   it('does not turn prompt-injection speech into symptoms', async () => {
