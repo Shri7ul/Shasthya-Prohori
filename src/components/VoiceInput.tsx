@@ -15,10 +15,11 @@ import {
   MAX_AUDIO_BYTES,
   MAX_RECORDING_SECONDS,
   fileExtensionForMime,
+  isPcmSilent,
   isVoiceRecordingSupported,
   pickRecorderMimeType,
-  shouldTranscodeForGemini,
-  transcodeToWav16k,
+  transcodeToWav16kDetailed,
+  type AudioLevels,
 } from '../lib/audio';
 import { readJson, writeJson } from '../lib/storage';
 
@@ -135,6 +136,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   const [showConsent, setShowConsent] = useState(false);
   const [phase, setPhase] = useState<Phase>('idle');
   const [seconds, setSeconds] = useState(0);
+  const [inputLevel, setInputLevel] = useState(0);
   const [transcript, setTranscript] = useState('');
   const [staged, setStaged] = useState<SymptomId[]>([]);
   const [unmapped, setUnmapped] = useState<string[]>([]);
@@ -149,6 +151,9 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   const mountedRef = useRef(true);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const levelRafRef = useRef<number | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const stopTimerRef = useRef<number | null>(null);
@@ -174,7 +179,58 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     }
   }
 
+  function stopLevelMeter(): void {
+    if (levelRafRef.current !== null) {
+      window.cancelAnimationFrame(levelRafRef.current);
+      levelRafRef.current = null;
+    }
+    analyserRef.current = null;
+    const context = audioContextRef.current;
+    audioContextRef.current = null;
+    if (context && context.state !== 'closed') {
+      void context.close().catch(() => undefined);
+    }
+    if (mountedRef.current) setInputLevel(0);
+  }
+
+  function startLevelMeter(stream: MediaStream): void {
+    if (typeof AudioContext === 'undefined') return;
+    try {
+      const context = new AudioContext();
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.7;
+      context.createMediaStreamSource(stream).connect(analyser);
+      audioContextRef.current = context;
+      analyserRef.current = analyser;
+      void context.resume().catch(() => undefined);
+
+      const data = new Uint8Array(analyser.fftSize);
+      let lastPaint = 0;
+      const tick = (timestamp: number): void => {
+        if (analyserRef.current !== analyser || !mountedRef.current) return;
+        analyser.getByteTimeDomainData(data);
+        let sumSquares = 0;
+        for (let index = 0; index < data.length; index += 1) {
+          const sample = ((data[index] ?? 128) - 128) / 128;
+          sumSquares += sample * sample;
+        }
+        if (timestamp - lastPaint >= 80) {
+          lastPaint = timestamp;
+          const rms = Math.sqrt(sumSquares / data.length);
+          setInputLevel(Math.min(1, rms * 8));
+        }
+        levelRafRef.current = window.requestAnimationFrame(tick);
+      };
+      levelRafRef.current = window.requestAnimationFrame(tick);
+    } catch {
+      // The meter is optional; recording still works without Web Audio.
+      stopLevelMeter();
+    }
+  }
+
   function stopStream(): void {
+    stopLevelMeter();
     const stream = streamRef.current;
     if (stream) {
       for (const track of stream.getTracks()) track.stop();
@@ -249,22 +305,32 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let uploadBlob = blob;
     let uploadMime = mimeType;
+    let levels: AudioLevels | null = null;
 
     try {
-      if (shouldTranscodeForGemini(mimeType)) {
-        setNotice({ tone: 'info', text: bn.voice.preparing });
-        try {
-          const wav = await transcodeToWav16k(blob);
-          if (wav.size > 0 && wav.size <= MAX_AUDIO_BYTES) {
-            uploadBlob = wav;
-            uploadMime = 'audio/wav';
-          }
-        } catch {
-          // Keep the original; the server maps M4A and can fall back to Groq.
+      setNotice({ tone: 'info', text: bn.voice.preparing });
+      try {
+        // Always send 16 kHz mono PCM WAV. Chrome's WebM/Opus is not one of
+        // Gemini's documented audio formats, even when the upload succeeds.
+        const wav = await transcodeToWav16kDetailed(blob);
+        if (wav.blob.size > MAX_AUDIO_BYTES) {
+          setNotice({ tone: 'error', text: bn.voice.tooLarge });
+          return;
         }
+        if (wav.blob.size > 0) {
+          uploadBlob = wav.blob;
+          uploadMime = 'audio/wav';
+          levels = wav.levels;
+        }
+      } catch {
+        // Keep the original; the server still maps every supported MIME.
       }
 
       if (!mountedRef.current || processingCancelledRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (levels && isPcmSilent(levels)) {
+        setNotice({ tone: 'error', text: bn.voice.noSignal });
         return;
       }
       setNotice({ tone: 'info', text: bn.voice.findingSymptoms });
@@ -423,6 +489,8 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         return;
       }
       streamRef.current = stream;
+      setInputLevel(0);
+      startLevelMeter(stream);
 
       const recorder = new MediaRecorder(stream, { mimeType });
       mediaRecorderRef.current = recorder;
@@ -694,6 +762,26 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
             <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" />
             <p className="text-xs font-black text-red-900">{bn.voice.listening}</p>
             <p className="ml-auto text-[11px] font-bold tabular-nums text-red-800">{timerText}</p>
+          </div>
+          <div className="mt-2">
+            <div className="flex items-center justify-between text-[10px] font-bold text-red-800">
+              <span>{bn.voice.level}</span>
+              <span className="tabular-nums">{formatBnNumber(Math.round(inputLevel * 100), 0)}%</span>
+            </div>
+            <div
+              role="meter"
+              aria-label={bn.voice.levelA11y}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(inputLevel * 100)}
+              className="mt-1 h-2 overflow-hidden rounded-full bg-red-200"
+            >
+              <div
+                aria-hidden="true"
+                className="h-full rounded-full bg-red-600 transition-[width] duration-75"
+                style={{ width: `${Math.round(inputLevel * 100)}%` }}
+              />
+            </div>
           </div>
           <div className="mt-3 grid grid-cols-2 gap-2">
             <button type="button" onClick={stopRecording} className="btn-secondary !border-red-300 !text-red-900">

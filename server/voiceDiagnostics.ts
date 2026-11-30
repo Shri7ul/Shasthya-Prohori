@@ -10,6 +10,7 @@ export type VoiceErrorKind =
   | 'invalid_json'
   | 'invalid_fields'
   | 'http_error'
+  | 'auth'
   | 'rate_limited'
   | 'timeout'
   | 'network'

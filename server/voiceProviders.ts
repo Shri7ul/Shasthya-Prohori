@@ -13,6 +13,7 @@ import {
 } from './gemini';
 import { parseExtraction, SYMPTOM_VOCABULARY } from './extraction';
 import { groqFetch, GROQ_TIMEOUT_MS } from './groq';
+import { markGroqAuthRejected } from './groqAuth';
 import { ProviderError } from './providerError';
 import { MIME_EXTENSIONS, STT_PROMPT } from './transcribe';
 import { groqExtractSymptoms } from './textExtraction';
@@ -307,6 +308,18 @@ export async function transcribeWithGroq(
   }
   httpStatus = upstream.status;
 
+  if (upstream.status === 401) {
+    markGroqAuthRejected();
+    emit(false, 'auth');
+    throw new ProviderError(
+      'Groq rejected the API key.',
+      false,
+      null,
+      null,
+      'auth',
+      upstream.status,
+    );
+  }
   if (upstream.status === 429) {
     emit(false, 'rate_limited');
     throw new ProviderError(

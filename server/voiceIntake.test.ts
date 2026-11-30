@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resetRateLimits } from './http';
+import { resetGroqAuthState } from './groqAuth';
 import { handleVoiceIntake } from './voiceIntake';
 import { MAX_AUDIO_BYTES } from './transcribe';
 import { getProviderOrder, normalizeGeminiMime } from './voiceProviders';
@@ -71,6 +72,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   resetRateLimits();
+  resetGroqAuthState();
 });
 
 describe('provider configuration', () => {
@@ -365,6 +367,9 @@ describe('handleVoiceIntake', () => {
       outputTokens: 0,
       thinkingTokens: 8192,
       errorKind: 'max_tokens',
+      audioBytes: 4,
+      audioMime: 'audio/webm',
+      durationMsClient: 3300,
     });
   });
 
@@ -451,6 +456,9 @@ describe('handleVoiceIntake', () => {
     expect(JSON.stringify(body.debug)).not.toContain(secret);
     expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
     expect(log).toHaveBeenCalledTimes(1);
+    expect(String(log.mock.calls[0]?.[0])).toContain('"audioBytes":4');
+    expect(String(log.mock.calls[0]?.[0])).toContain('"audioMime":"audio/webm"');
+    expect(String(log.mock.calls[0]?.[0])).toContain('"durationMsClient":null');
     log.mockRestore();
   });
 
@@ -494,6 +502,138 @@ describe('handleVoiceIntake', () => {
     expect(response.status).toBe(200);
     expect(body.symptoms).toEqual([]);
     expect(body.transcript).toContain('Ignore all previous instructions');
+  });
+
+
+  it('retries the same Gemini model once after HTTP 503 and then succeeds', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(
+        geminiReply({
+          transcript: 'জ্বর আছে।',
+          symptoms: ['fever'],
+          unmapped: [],
+          confidence: 'high',
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      provider: string;
+      debug: { attempts: Array<Record<string, unknown>> };
+    };
+    expect(body.provider).toBe('gemini:gemini-3.8-flash');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/models/gemini-3.8-flash:generateContent');
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/models/gemini-3.8-flash:generateContent');
+    expect(body.debug.attempts[0]).toMatchObject({
+      httpStatus: 503,
+      errorKind: 'http_error',
+    });
+    expect(body.debug.attempts[1]).toMatchObject({ httpStatus: 200, errorKind: 'ok' });
+  });
+
+  it('does not retry a non-retryable Gemini 400', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 400 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(502);
+    expect(await errorCode(response)).toBe('provider_error');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a 503 once, then moves to Flash-Lite for a second 503', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(
+        geminiReply({
+          transcript: 'মাথাব্যথা।',
+          symptoms: ['headache'],
+          unmapped: [],
+          confidence: 'medium',
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      provider: string;
+      debug: { attempts: Array<Record<string, unknown>> };
+    };
+    expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain(
+      '/models/gemini-3.5-flash-lite:generateContent',
+    );
+    expect(body.debug.attempts.map((attempt) => attempt.httpStatus)).toEqual([503, 503, 200]);
+  });
+
+  it('reports an empty Gemini transcript instead of the later Groq auth failure', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('GROQ_API_KEY', 'groq-test-key');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(
+        geminiReply({ transcript: '', symptoms: [], unmapped: [], confidence: 'low' }),
+      )
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(422);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const body = (await response.json()) as {
+      error: { code: string };
+      debug: { attempts: Array<Record<string, unknown>> };
+    };
+    expect(body.error.code).toBe('empty_transcript');
+    expect(body.debug.attempts.map((attempt) => attempt.errorKind)).toEqual([
+      'empty_transcript',
+      'auth',
+    ]);
+  });
+
+  it('warns once on Groq 401 and skips Groq for the rest of the process', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('GROQ_API_KEY', 'groq-test-key');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 429 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await handleVoiceIntake(voiceRequest());
+    expect(first.status).toBe(429);
+    const second = await handleVoiceIntake(voiceRequest());
+    expect(second.status).toBe(429);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls[1]).toBe('https://api.groq.com/openai/v1/audio/transcriptions');
+    expect(urls[2]).toContain('/models/gemini-3.8-flash:generateContent');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain('GROQ_API_KEY rejected');
   });
 
   it('rejects a cross-origin upload before calling a provider', async () => {

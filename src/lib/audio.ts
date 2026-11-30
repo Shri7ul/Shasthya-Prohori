@@ -1,6 +1,8 @@
 export const MAX_RECORDING_SECONDS = 30;
 export const MAX_AUDIO_BYTES = 1_572_864; // 1.5 MiB, matches the API cap
 export const WAV_SAMPLE_RATE = 16_000;
+/** Peak amplitude below roughly -40 dBFS is treated as no usable mic signal. */
+export const DEFAULT_SILENCE_PEAK_THRESHOLD = 0.01;
 
 const MIME_CANDIDATES = [
   'audio/webm;codecs=opus',
@@ -32,13 +34,37 @@ export function isVoiceRecordingSupported(): boolean {
   return Boolean(navigator.mediaDevices?.getUserMedia) && pickRecorderMimeType() !== null;
 }
 
-/**
- * Gemini's audio docs list M4A but not the `audio/mp4` MIME that iOS
- * MediaRecorder produces. Only that gap is transcoded; WebM/Opus and OGG/Opus
- * are sent natively because Gemini accepts those containers.
- */
-export function shouldTranscodeForGemini(mime: string): boolean {
-  return mime.split(';')[0]?.trim().toLowerCase() === 'audio/mp4';
+export interface AudioLevels {
+  peak: number;
+  rms: number;
+}
+
+export interface TranscodedWav {
+  blob: Blob;
+  levels: AudioLevels;
+  durationSeconds: number;
+}
+
+/** Measure the decoded mono PCM before deciding whether anything was spoken. */
+export function measureAudioLevels(samples: Float32Array): AudioLevels {
+  let peak = 0;
+  let sumSquares = 0;
+  for (let index = 0; index < samples.length; index += 1) {
+    const value = samples[index] ?? 0;
+    peak = Math.max(peak, Math.abs(value));
+    sumSquares += value * value;
+  }
+  return {
+    peak,
+    rms: samples.length > 0 ? Math.sqrt(sumSquares / samples.length) : 0,
+  };
+}
+
+export function isPcmSilent(
+  levels: Pick<AudioLevels, 'peak'>,
+  threshold = DEFAULT_SILENCE_PEAK_THRESHOLD,
+): boolean {
+  return levels.peak < threshold;
 }
 
 function writeAscii(view: DataView, offset: number, value: string): void {
@@ -78,7 +104,12 @@ export function encodeWavPcm16(
   return buffer;
 }
 
-export async function transcodeToWav16k(blob: Blob): Promise<Blob> {
+/**
+ * Decode whatever MediaRecorder produced, then resample to the 16 kHz mono
+ * PCM WAV that every supported provider can read. This runs on every browser,
+ * not only iOS, so Gemini never has to decode WebM/Opus itself.
+ */
+export async function transcodeToWav16kDetailed(blob: Blob): Promise<TranscodedWav> {
   const encoded = await blob.arrayBuffer();
   const decodeContext = new AudioContext();
   let decoded: AudioBuffer;
@@ -100,6 +131,15 @@ export async function transcodeToWav16k(blob: Blob): Promise<Blob> {
   source.start(0);
 
   const rendered = await offline.startRendering();
-  const wav = encodeWavPcm16(rendered.getChannelData(0), WAV_SAMPLE_RATE);
-  return new Blob([wav], { type: 'audio/wav' });
+  const samples = rendered.getChannelData(0);
+  const wav = encodeWavPcm16(samples, WAV_SAMPLE_RATE);
+  return {
+    blob: new Blob([wav], { type: 'audio/wav' }),
+    levels: measureAudioLevels(samples),
+    durationSeconds: rendered.duration,
+  };
+}
+
+export async function transcodeToWav16k(blob: Blob): Promise<Blob> {
+  return (await transcodeToWav16kDetailed(blob)).blob;
 }

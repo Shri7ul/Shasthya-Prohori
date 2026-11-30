@@ -8,12 +8,13 @@ import {
   jsonResponse,
   methodNotAllowed,
 } from './http';
-import { AttemptBudget, VOICE_TOTAL_BUDGET_MS } from './budget';
+import { AttemptBudget, MIN_PROVIDER_ATTEMPT_MS, VOICE_TOTAL_BUDGET_MS } from './budget';
 import {
   GeminiRequestError,
   GEMINI_FALLBACK_TIMEOUT_MS,
   GEMINI_PRIMARY_TIMEOUT_MS,
 } from './gemini';
+import { isGroqAuthRejected } from './groqAuth';
 import { ProviderError } from './providerError';
 import { MIME_EXTENSIONS, MAX_AUDIO_BYTES } from './transcribe';
 import { DEFAULT_GROQ_LLM_MODEL } from './textExtraction';
@@ -36,17 +37,36 @@ import {
 const MAX_MULTIPART_BYTES = MAX_AUDIO_BYTES + 64 * 1024;
 const VOICE_RATE_LIMIT = { limit: 6, windowMs: 60_000 } as const;
 
-interface FailureState {
-  rateLimited: boolean;
+type ResponseOutcome =
+  | 'empty_transcript'
+  | 'rate_limited'
+  | 'blocked'
+  | 'output_invalid'
+  | 'provider_error';
+
+/**
+ * One outcome wins regardless of which provider answered last. Gemini's empty
+ * transcript is more actionable than a later Groq auth failure.
+ */
+const OUTCOME_PRIORITY: Readonly<Record<ResponseOutcome, number>> = {
+  provider_error: 0,
+  output_invalid: 1,
+  blocked: 2,
+  rate_limited: 3,
+  empty_transcript: 4,
+};
+
+const GEMINI_RETRY_DELAY_MS = 800;
+
+interface AttemptFailure {
   retryAfter: string | null;
   partialTranscript: string | null;
-  kind: VoiceErrorKind | null;
+  kind: VoiceErrorKind;
 }
 
-function failureFor(error: unknown): FailureState {
+function failureFor(error: unknown): AttemptFailure {
   if (error instanceof GeminiRequestError) {
     return {
-      rateLimited: error.status === 429,
       retryAfter: error.retryAfter,
       partialTranscript: null,
       kind: error.kind,
@@ -54,18 +74,36 @@ function failureFor(error: unknown): FailureState {
   }
   if (error instanceof ProviderError) {
     return {
-      rateLimited: error.rateLimited,
       retryAfter: error.retryAfter,
       partialTranscript: error.partialTranscript,
       kind: error.kind,
     };
   }
   return {
-    rateLimited: false,
     retryAfter: null,
     partialTranscript: null,
     kind: 'provider_error',
   };
+}
+
+function isRetryableGemini(error: unknown): boolean {
+  if (!(error instanceof GeminiRequestError)) return false;
+  if (error.kind === 'timeout' || error.kind === 'network') return true;
+  return error.kind === 'http_error' && (error.status === 500 || error.status === 503);
+}
+
+function outcomeFor(kind: VoiceErrorKind): ResponseOutcome {
+  if (isEmptyKind(kind)) return 'empty_transcript';
+  if (kind === 'rate_limited') return 'rate_limited';
+  if (kind === 'blocked') return 'blocked';
+  if (isDurationKind(kind)) return 'output_invalid';
+  return 'provider_error';
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 function isAudioMime(mime: string): boolean {
@@ -94,13 +132,6 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
   }
 
   const debugEnabled = voiceDebugAllowed(request);
-  const attempts: VoiceAttemptDiagnostic[] = [];
-  const observe = debugEnabled
-    ? (attempt: VoiceAttemptDiagnostic): void => {
-        attempts.push(attempt);
-        logVoiceAttempt(attempt);
-      }
-    : undefined;
 
   const declaredLength = contentLength(request);
   if (declaredLength !== null && declaredLength > MAX_MULTIPART_BYTES) {
@@ -119,8 +150,9 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
 
   const geminiKey = envValue('GEMINI_API_KEY');
   const groqKey = envValue('GROQ_API_KEY');
+  const groqUsable = Boolean(groqKey) && !isGroqAuthRejected();
   const order = getProviderOrder().filter((provider) =>
-    provider === 'gemini' ? Boolean(geminiKey) : Boolean(groqKey),
+    provider === 'gemini' ? Boolean(geminiKey) : groqUsable,
   );
   if (order.length === 0) {
     return errorResponse(503, 'not_configured', 'Voice intake is not configured.');
@@ -161,6 +193,19 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
     return errorResponse(400, 'invalid_input', 'Could not read the audio upload.');
   }
   const durationMsClient = parseClientDuration(form);
+  const attempts: VoiceAttemptDiagnostic[] = [];
+  const observe = debugEnabled
+    ? (attempt: VoiceAttemptDiagnostic): void => {
+        const enriched = {
+          ...attempt,
+          audioBytes: bytes.byteLength,
+          audioMime: mime,
+          durationMsClient,
+        };
+        attempts.push(enriched);
+        logVoiceAttempt(enriched);
+      }
+    : undefined;
   const debugInfo = (): VoiceDebugInfo => ({
     attempts,
     audioBytes: bytes.byteLength,
@@ -175,36 +220,36 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
   const groqLlmModel = envValue('GROQ_LLM_MODEL') ?? DEFAULT_GROQ_LLM_MODEL;
   const budget = new AttemptBudget(VOICE_TOTAL_BUDGET_MS);
 
-  let lastEmpty: VoiceDraft | null = null;
-  let sawEmpty = false;
-  let failedAfterEmpty = false;
   const emptyProviders = new Set<string>();
-  let failure: FailureState = {
-    rateLimited: false,
-    retryAfter: null,
-    partialTranscript: null,
-    kind: null,
-  };
+  let outcome: ResponseOutcome | null = null;
+  let outcomeRetryAfter: string | null = null;
+  let partialTranscript: string | null = null;
   let attempted = false;
+
+  const noteOutcome = (next: ResponseOutcome, retryAfter: string | null = null): void => {
+    const currentPriority = outcome === null ? -1 : OUTCOME_PRIORITY[outcome];
+    const nextPriority = OUTCOME_PRIORITY[next];
+    if (nextPriority > currentPriority) {
+      outcome = next;
+      outcomeRetryAfter = next === 'rate_limited' ? retryAfter : null;
+    } else if (nextPriority === currentPriority && next === 'rate_limited' && !outcomeRetryAfter) {
+      outcomeRetryAfter = retryAfter;
+    }
+  };
 
   const rememberFailure = (error: unknown): void => {
     const next = failureFor(error);
-    failure = {
-      rateLimited: failure.rateLimited || next.rateLimited,
-      retryAfter: failure.retryAfter ?? next.retryAfter,
-      partialTranscript: failure.partialTranscript ?? next.partialTranscript,
-      kind: next.kind ?? failure.kind,
-    };
-    if (sawEmpty) failedAfterEmpty = true;
+    partialTranscript ??= next.partialTranscript;
+    noteOutcome(outcomeFor(next.kind), next.retryAfter);
   };
 
   const respondDraft = (draft: VoiceDraft, provider: string): Response =>
     jsonResponse(withDebug({ ...draft, provider }));
 
-  const respondFailure = (kind: VoiceErrorKind, rateLimited: boolean): Response => {
-    if (rateLimited || kind === 'rate_limited') {
-      const headers: HeadersInit | undefined = failure.retryAfter
-        ? { 'Retry-After': failure.retryAfter }
+  const respondFailure = (kind: ResponseOutcome): Response => {
+    if (kind === 'rate_limited') {
+      const headers: HeadersInit | undefined = outcomeRetryAfter
+        ? { 'Retry-After': outcomeRetryAfter }
         : undefined;
       return jsonResponse(
         withDebug({
@@ -215,7 +260,7 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
         headers,
       );
     }
-    if (isEmptyKind(kind)) {
+    if (kind === 'empty_transcript') {
       return jsonResponse(
         withDebug({
           ok: false,
@@ -233,7 +278,7 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
         422,
       );
     }
-    if (isDurationKind(kind)) {
+    if (kind === 'output_invalid') {
       return jsonResponse(
         withDebug({
           ok: false,
@@ -262,34 +307,47 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
         (model, index, all) => model.length > 0 && all.indexOf(model) === index,
       );
       for (const [index, model] of geminiModels.entries()) {
-        if (!budget.canStart()) break providerLoop;
-        attempted = true;
-        const attemptMs = index === 0 ? GEMINI_PRIMARY_TIMEOUT_MS : GEMINI_FALLBACK_TIMEOUT_MS;
-        const timeoutMs = budget.nextTimeout(attemptMs);
-        try {
-          const draft = await geminiVoiceIntake(
-            bytes,
-            mime,
-            geminiKey,
-            model,
-            timeoutMs,
-            observe,
-          );
-          const providerId = `gemini:${model}`;
-          if (draft.transcript) return respondDraft(draft, providerId);
-          lastEmpty = draft;
-          sawEmpty = true;
-          emptyProviders.add('gemini');
-          // Empty speech is retried once with the next configured provider.
-          break;
-        } catch (error) {
-          rememberFailure(error);
+        let retried = false;
+        while (true) {
+          if (!budget.canStart()) break providerLoop;
+          attempted = true;
+          const attemptMs = index === 0 ? GEMINI_PRIMARY_TIMEOUT_MS : GEMINI_FALLBACK_TIMEOUT_MS;
+          const timeoutMs = budget.nextTimeout(attemptMs);
+          try {
+            const draft = await geminiVoiceIntake(
+              bytes,
+              mime,
+              geminiKey,
+              model,
+              timeoutMs,
+              observe,
+            );
+            const providerId = `gemini:${model}`;
+            if (draft.transcript) return respondDraft(draft, providerId);
+            noteOutcome('empty_transcript');
+            emptyProviders.add('gemini');
+            // Empty speech is retried once with the next configured provider.
+            break;
+          } catch (error) {
+            rememberFailure(error);
+            if (
+              !retried &&
+              isRetryableGemini(error) &&
+              budget.remainingMs() >= GEMINI_RETRY_DELAY_MS + MIN_PROVIDER_ATTEMPT_MS
+            ) {
+              retried = true;
+              await wait(GEMINI_RETRY_DELAY_MS);
+              continue;
+            }
+            break;
+          }
         }
+        if (emptyProviders.has('gemini')) break;
       }
       continue;
     }
 
-    if (provider === 'groq' && groqKey) {
+    if (provider === 'groq' && groqKey && !isGroqAuthRejected()) {
       if (!budget.canStart()) break;
       attempted = true;
       const timeoutMs = budget.nextTimeout(12_000);
@@ -305,8 +363,7 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
         );
         const providerId = `groq:${groqModel}`;
         if (draft.transcript) return respondDraft(draft, providerId);
-        lastEmpty = draft;
-        sawEmpty = true;
+        noteOutcome('empty_transcript');
         emptyProviders.add('groq');
       } catch (error) {
         rememberFailure(error);
@@ -314,7 +371,7 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
     }
   }
 
-  if (failure.partialTranscript) {
+  if (partialTranscript) {
     return jsonResponse(
       withDebug({
         ok: false,
@@ -322,24 +379,16 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
           code: 'upstream_error',
           message: 'Voice provider returned a transcript but extraction failed.',
         },
-        transcript: failure.partialTranscript,
+        transcript: partialTranscript,
       }),
       502,
     );
   }
 
-  if (lastEmpty && !failedAfterEmpty) {
-    return respondFailure('empty_transcript', false);
-  }
-
-  if (failure.kind || failure.rateLimited) {
-    return respondFailure(failure.kind ?? 'provider_error', failure.rateLimited);
-  }
-
-  if (lastEmpty) return respondFailure('empty_transcript', false);
+  if (outcome) return respondFailure(outcome);
 
   if (!attempted) {
     return errorResponse(503, 'not_configured', 'Voice intake is not configured.');
   }
-  return respondFailure('provider_error', false);
+  return respondFailure('provider_error');
 }

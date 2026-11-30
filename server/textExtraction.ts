@@ -7,6 +7,7 @@ import {
 } from './gemini';
 import { geminiExtractSymptoms } from './geminiExtract';
 import { groqFetch, GROQ_TIMEOUT_MS } from './groq';
+import { isGroqAuthRejected, markGroqAuthRejected } from './groqAuth';
 import {
   EXTRACTION_SYSTEM_PROMPT,
   extractionJsonSchema,
@@ -119,6 +120,18 @@ export async function groqExtractSymptoms(
   }
   httpStatus = upstream.status;
 
+  if (upstream.status === 401) {
+    markGroqAuthRejected();
+    emit(false, 'auth');
+    throw new ProviderError(
+      'Groq rejected the API key.',
+      false,
+      null,
+      null,
+      'auth',
+      upstream.status,
+    );
+  }
   if (upstream.status === 429) {
     emit(false, 'rate_limited');
     throw new ProviderError(
@@ -208,7 +221,7 @@ export async function extractSymptomsFromText(
     }
   }
 
-  if (groqKey && budget.canStart()) {
+  if (groqKey && !isGroqAuthRejected() && budget.canStart()) {
     const model = envValue('GROQ_LLM_MODEL') ?? DEFAULT_GROQ_LLM_MODEL;
     const timeoutMs = budget.nextTimeout(GROQ_TIMEOUT_MS);
     if (timeoutMs > 0) {
