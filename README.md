@@ -16,13 +16,15 @@ After floods, dengue, dehydration from diarrhoea, and skin infections rise at th
 - Transparent client-side scoring with per-condition reasons and medical-safe Bangla wording.
 - Overall Low / Medium / High result; danger signs elevate the overall result to High.
 - Bangla voice intake: record, live timer, auto-stop at 30 s, transcript plus symptom chips from one `/api/voice-intake` request. The transcript stays editable.
-- Gemini `gemini-3.8-flash` is the primary model; `gemini-3.5-flash-lite` is the fallback. If Gemini fails, is rate-limited, times out, or returns an empty/invalid result, the server tries Flash-Lite, then Groq Whisper.
+- Gemini model chain: `gemini-3.8-flash` primary → `gemini-3.6-flash` mid → `gemini-3.5-flash-lite` → Groq Whisper. The primary is retried twice on HTTP 500/503 (800 ms, then 1600 ms) before moving down the chain. Only the primary gets same-model retries. Set `GEMINI_MODEL_MID=` (empty) to skip the mid model.
 - Gemini now uses the stable **`POST /v1beta/models/{model}:generateContent`** API with inline audio, `systemInstruction`, and a JSON `responseSchema`. The old Interactions API beta path, `Api-Revision`, Gemini `store`/body `model`, and Gemini `temperature` were removed.
-- Gemini 3 thinking is set to the **minimum supported level**: `LOW` for `gemini-3.8-flash` (it does not support `MINIMAL`) and `MINIMAL` for `gemini-3.5-flash-lite`.
-- Provider timeouts: Gemini primary **15 s**, Gemini fallback **10 s**, Groq text **12 s**, server total **35 s**. No provider starts after the budget is gone. The client aborts at **40 s** and offers a cancel button.
+- Gemini 3 thinking is set to the **minimum supported level**: `LOW` for `gemini-3.8-flash` (it does not support `MINIMAL`) and `MINIMAL` for `gemini-3.6-flash` and `gemini-3.5-flash-lite`.
+- Provider timeouts: Gemini primary **15 s**, Gemini mid and Lite **10 s each**, Groq text **12 s**, server total **35 s**. Retry sleeps count against the same budget. No provider starts after the budget is gone. The client aborts at **40 s** and offers a cancel button.
+- Dev-only diagnostics: send `x-voice-debug: 1` (non-production or `DEBUG_VOICE=1`). `debug.attempts` lists each model/status, and `debug.answeredBy` names the model that finally answered (`gemini:<model>` or `groq:<model>`) or `null`. The metadata never includes audio, transcript, or raw provider bodies.
 - Typed extraction also gets the 40 s client timeout, a **“লক্ষণ খুঁজছি…”** progress state, and a cancel button.
 - Extracted symptoms appear as removable chips. **Nothing is merged until the user taps “নির্বাচিত লক্ষণে যোগ করুন”**; the app never auto-advances.
-- Offline and API-failure fallback: a deterministic Bangla keyword extractor runs on the phone. Typed text and the normal icon picker keep working without a network.
+- If the LLM returns symptoms, the deterministic extractor may find additional ones from the transcript. Those are shown separately as **not pre-selected** suggestions under “আপনি কি এগুলোও বোঝাতে চেয়েছেন?”; tapping one adds it to the removable chips. If the LLM fails or returns no symptoms, local results behave as ordinary chips. Risk is still computed only after explicit confirmation.
+- Offline and API-failure fallback: a deterministic Bangla extractor runs on the phone. It tolerates documented ASR misspellings and romanized Bangla (for example `jor`, `bomi bhab`, `matha betha`, `patla paikhana`) with conservative unique-best fuzzy matching. Typed text and the normal icon picker keep working without a network.
 - Explicit Bangla consent names Google Gemini **and** Groq, says we do not store audio/transcripts, and warns that free-tier services may use inputs to improve their products, so personal details should not be spoken.
 - **Live weather and flood context** for the selected upazila from Open-Meteo, fetched in the browser.
 - **Historical mode**: pick a date or use a June 2022 Sylhet/Sunamganj preset; the same card uses archive rainfall and historical GloFAS discharge.
@@ -86,7 +88,8 @@ The June 2022 presets are real archive queries, but the explicit 2× rule is str
 
 ```text
 microphone → POST /api/voice-intake
-             ├─ Gemini 3.8 Flash (audio + JSON schema, 15 s)
+             ├─ Gemini 3.8 Flash (audio + JSON schema, 15 s; 2 retries on 500/503)
+             ├─ Gemini 3.6 Flash (audio + JSON schema, 10 s)
              ├─ Gemini 3.5 Flash-Lite (audio + JSON schema, 10 s)
              └─ Groq Whisper → Gemini/Groq text extraction (12 s)
                                       ↓
@@ -107,6 +110,18 @@ Open-Meteo forecast + flood APIs (browser)
 
 The AI layer only proposes symptom IDs. It never computes a score, risk level, diagnosis, or treatment advice. The risk engine in `src/engine` has no network dependency.
 
+### Tolerant symptom extraction
+
+The local extractor combines four conservative layers: exact Bangla phrases, documented ASR confusions, romanized Bangla/English spellings, and a pure phonetic skeleton with unique-best token-level Levenshtein matching. The skeleton maps `ী→ি`, `ূ→ু`, `ণ→ন`, `শ/ষ→স`, `য়→য`, `ড়→র`, `ঢ়→ঢ`, removes hasanta/nukta/chandrabindu/zero-width characters, treats `ও/ো` and `অ/ো` leniently, and collapses doubled Bangla consonants. Latin input is lower-cased, stripped of punctuation and repeated letters (`jorrr→jor`).
+
+Fuzzy matching is deliberately narrow. A token needs a unique best match, at least 3 characters, and is never matched if it is a function/common word. Distance is at most 1 for lengths 3–5 and at most 2 for lengths 6+. Single-token fuzzy matching starts at 5 letters: shorter symptoms such as `ঘা`, `কাটা`, `বমি`, `ফোলা`, `রাশ`, and `পুজ` rely on exact/ASR spellings instead. A multi-token phrase must contain at least one exact anchor token. This prevents `ঘাটে`→`ঘায়ে` and `চায়ে`→`ঘায়ে` style collisions.
+
+Negation applies to exact and fuzzy matches, including Bangla and romanized forms (`নেই`, `না`, `nei`, `nai`, `na`, `no`, `not`). `বুমি নেই`, `বুমি হচ্ছে না`, and `bomi hochhe na` select nothing. Bare `বমি` is a nausea cue only when the clause does not describe actual vomiting; `বমি হচ্ছে` maps to `persistent_vomiting` only, while `বমি ভাব` maps to `nausea`.
+
+Deliberately uncertain mappings are not guessed. **`জোর` alone is not fever** (it commonly means force/emphasis); it is mapped only when the surrounding phrase is clearly `জ্বর`. `জর` is exact-only so `জরুরি` does not match. `পুজ`/`পুঁজ`/`রাশ` are exact-word only, so `পুজোয়`, `পুঁজি`, and `রাশি` do not become pus or rash. `জল`, `বল`, `ভালো`, `কথা`, `বাস`, `ঘাটে`, `ফুলে`, and similar high-collision words are stopwords for fuzzy matching. `ভমি`/`বোমি` are included as reasonably certain ASR variants in a vomiting context; a vague sound alone is left in `unmapped`. Where no ASR variant was reasonably certain, notably for `long_water_exposure`, the dictionary keeps the exact/romanized phrases rather than inventing one. Bare `rokto` was removed so `rokto group` is not treated as bleeding.
+
+The extractor's regression suite has **92 positive** misspelled/Banglish/mixed-script/negation/multi-symptom cases and **90 unrelated Bangla/Banglish false-positive cases**; all 90 extract no symptoms and no unmapped phrases. If a future rule causes a false positive, tighten the rule rather than deleting the test.
+
 ## Stack
 
 - Vite 6 + React 18 + TypeScript (strict)
@@ -117,7 +132,7 @@ The AI layer only proposes symptom IDs. It never computes a score, risk level, d
 - Vitest
 - zod for server response validation
 - Vercel Functions: Node.js runtime for `/api/voice-intake` and `/api/extract-symptoms`; Edge for the legacy `/api/transcribe`
-- Google Gemini `generateContent`: `gemini-3.8-flash` primary, `gemini-3.5-flash-lite` fallback
+- Google Gemini `generateContent`: `gemini-3.8-flash` primary, `gemini-3.6-flash` mid, `gemini-3.5-flash-lite` fallback
 - Groq: `whisper-large-v3` for Bangla speech fallback; `openai/gpt-oss-20b` for strict JSON text fallback
 - Open-Meteo forecast, historical archive, and GloFAS flood APIs
 - Self-hosted Noto Sans Bengali via `@fontsource/noto-sans-bengali`
@@ -133,7 +148,7 @@ cp .env.example .env.local       # macOS/Linux; on PowerShell: Copy-Item .env.ex
 npm run dev                      # http://localhost:5173
 ```
 
-At least one provider key is required. Set both keys to exercise the intended Gemini → Gemini Flash-Lite → Groq order. Weather works without any key.
+At least one provider key is required. Set both keys to exercise the intended Gemini primary → Gemini mid → Gemini Flash-Lite → Groq order. Weather works without any key.
 
 `npm run dev` serves both the Vite app and the API. A development-only Vite middleware converts Node requests to Web `Request` objects and calls the same handlers used by the deployed Functions.
 
@@ -149,6 +164,7 @@ See [`.env.example`](.env.example). All values are server-side only; do not pref
 | --- | --- | --- |
 | `GEMINI_API_KEY` | — | Primary Gemini audio and text extraction; server-only |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Primary Gemini Flash model |
+| `GEMINI_MODEL_MID` | `gemini-3.6-flash` | Mid Gemini model; set empty to skip |
 | `GEMINI_MODEL_FALLBACK` | `gemini-3.5-flash-lite` | Gemini Flash-Lite fallback |
 | `GROQ_API_KEY` | — | Groq Whisper speech fallback and Groq text fallback |
 | `GROQ_STT_MODEL` | `whisper-large-v3` | Groq speech-to-text model |
@@ -157,10 +173,13 @@ See [`.env.example`](.env.example). All values are server-side only; do not pref
 
 ## Implementation references actually fetched this session
 
-Only these pages were fetched for this change. The two `ai.google.dev` URLs returned **HTTP 301** and redirected to Google AI Studio; the request/response shape was read at the redirect target. No live Gemini request was made.
+These pages were fetched for the voice/model changes. The two `ai.google.dev` URLs returned **HTTP 301** and redirected to Google AI Studio; the request/response shape was read at the redirect target. A live Gemini audio request was also made with a synthesized Bangla WAV through the real `/api/voice-intake` handler; see the live result in Known limitations.
 
 - [generateContent REST reference](https://ai.google.dev/api/generate-content/generate-content) — 301 to AI Studio. Confirmed `POST /v1beta/models/{model}:generateContent`, `contents`, `systemInstruction`, `generationConfig.responseMimeType`, `generationConfig.responseSchema`, and `candidates[].content.parts[].text`.
 - [Gemini thinking](https://ai.google.dev/gemini-api/docs/thinking) — 301 to AI Studio. Confirmed thinking levels `MINIMAL`/`LOW`/`MEDIUM`/`HIGH`/`XHIGH` and per-model support.
+- [Gemini 3.6 Flash model page](https://aistudio.google.com/docs/models/gemini-3.6-flash) — direct AI Studio. Confirmed audio is a supported input alongside text/image/video/PDF, and structured outputs are supported.
+- [Gemini pricing](https://aistudio.google.com/docs/pricing#gemini-3.6-flash) — direct AI Studio. Confirmed a free tier for `gemini-3.8-flash`, `gemini-3.6-flash`, and `gemini-3.5-flash-lite` input/output.
+- [Gemini deprecations](https://aistudio.google.com/docs/deprecations) — direct AI Studio. Confirmed `gemini-3.6-flash` is listed as released 2026-07-21 with no shutdown date.
 - [Vercel function duration](https://vercel.com/docs/functions/configuring-functions/duration) — direct. Confirmed Hobby maximum 300 s with Fluid Compute; 60 s is valid.
 - [Open-Meteo Flood API](https://open-meteo.com/en/docs/flood-api) — direct. Confirmed `river_discharge`, `start_date`/`end_date`, `past_days`, and archive availability from 1984.
 - [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api) — direct. Confirmed archive endpoint and `start_date`/`end_date`.
@@ -174,7 +193,7 @@ npm test
 npm run build
 ```
 
-Current local result: **146 tests in 7 files pass**; TypeScript passes; Vite production build succeeds. The build precaches 37 entries (1,034.19 KiB); JS is **435.15 kB (gzip 129.74 kB)** and CSS is **53.11 kB (gzip 13.54 kB)**.
+Current local result: **348 tests in 7 files pass**; TypeScript passes; Vite production build succeeds. The build precaches 37 entries (1,050.56 KiB); JS is **451.35 kB (gzip 134.73 kB)** and CSS is **53.67 kB (gzip 13.62 kB)**.
 
 The weather tests cover: a qualified peak 10 days ago, an active flood, flat and noisy-flat rivers, all-null river with rain-only, empty/NaN input, exact `2×` and `0.8×` boundaries, live URL shape, historical date ranges, 8 s timeout, malformed JSON, offline, cache age, and malformed cache.
 
@@ -189,7 +208,7 @@ The weather tests cover: a qualified peak 10 days ago, an active flood, flat and
 ## Known limitations
 
 - No clinical validation, clinician review, or claim that the output is medical advice.
-- No live Gemini/audio round trip was possible in this workspace: `.env.local` has no `GEMINI_API_KEY`, and no microphone/audio fixture was available. Gemini paths are covered by mocked tests only.
+- Live Gemini audio was tested once with a synthesized Bangla WAV (public TTS, not a microphone): `"আমার জ্বর আর বমি হচ্ছে"` returned `fever` + `persistent_vomiting`. The observed chain was primary 503 → primary retry timeout → mid timeout → `gemini-3.5-flash-lite` answered in 1.6 s; `answeredBy` was `gemini:gemini-3.5-flash-lite`. Groq audio and browser microphone capture remain covered by mocked tests/manual checks, not a live round trip.
 - No Vercel CLI/auth/deployment verification was performed.
 - The 2× GloFAS heuristic does not qualify the real June 2022 Sylhet Sadar or Sunamganj Sadar archive peaks, so the presets show an honest “no clear peak” note instead of a receding-flood status.
 - No photo analysis yet; the photo card stays disabled for the next day.

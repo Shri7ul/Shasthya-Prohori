@@ -56,7 +56,7 @@ const OUTCOME_PRIORITY: Readonly<Record<ResponseOutcome, number>> = {
   empty_transcript: 4,
 };
 
-const GEMINI_RETRY_DELAY_MS = 800;
+const GEMINI_RETRY_DELAYS_MS = [800, 1600] as const;
 
 interface AttemptFailure {
   retryAfter: string | null;
@@ -87,9 +87,12 @@ function failureFor(error: unknown): AttemptFailure {
 }
 
 function isRetryableGemini(error: unknown): boolean {
-  if (!(error instanceof GeminiRequestError)) return false;
-  if (error.kind === 'timeout' || error.kind === 'network') return true;
-  return error.kind === 'http_error' && (error.status === 500 || error.status === 503);
+  // Retry only explicit transient HTTP failures on the primary model. A
+  // timeout has already spent its full attempt budget; retrying it would
+  // starve the mid/Lite fallbacks. Timeouts therefore move down the chain.
+  return error instanceof GeminiRequestError &&
+    error.kind === 'http_error' &&
+    (error.status === 500 || error.status === 503);
 }
 
 function outcomeFor(kind: VoiceErrorKind): ResponseOutcome {
@@ -206,11 +209,13 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
         logVoiceAttempt(enriched);
       }
     : undefined;
+  let answeredBy: string | null = null;
   const debugInfo = (): VoiceDebugInfo => ({
     attempts,
     audioBytes: bytes.byteLength,
     audioMime: mime,
     durationMsClient,
+    answeredBy,
   });
   const withDebug = (body: Record<string, unknown>): Record<string, unknown> =>
     debugEnabled ? { ...body, debug: debugInfo() } : body;
@@ -243,8 +248,10 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
     noteOutcome(outcomeFor(next.kind), next.retryAfter);
   };
 
-  const respondDraft = (draft: VoiceDraft, provider: string): Response =>
-    jsonResponse(withDebug({ ...draft, provider }));
+  const respondDraft = (draft: VoiceDraft, provider: string): Response => {
+    answeredBy = provider;
+    return jsonResponse(withDebug({ ...draft, provider }));
+  };
 
   const respondFailure = (kind: ResponseOutcome): Response => {
     if (kind === 'rate_limited') {
@@ -303,11 +310,11 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
     if (emptyProviders.has(provider)) continue;
 
     if (provider === 'gemini' && geminiKey) {
-      const geminiModels = [models.primary, models.fallback].filter(
+      const geminiModels = [models.primary, models.mid, models.fallback].filter(
         (model, index, all) => model.length > 0 && all.indexOf(model) === index,
       );
       for (const [index, model] of geminiModels.entries()) {
-        let retried = false;
+        let retries = 0;
         while (true) {
           if (!budget.canStart()) break providerLoop;
           attempted = true;
@@ -330,13 +337,15 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
             break;
           } catch (error) {
             rememberFailure(error);
+            const retryDelay = GEMINI_RETRY_DELAYS_MS[retries];
             if (
-              !retried &&
+              index === 0 &&
+              retryDelay !== undefined &&
               isRetryableGemini(error) &&
-              budget.remainingMs() >= GEMINI_RETRY_DELAY_MS + MIN_PROVIDER_ATTEMPT_MS
+              budget.remainingMs() >= retryDelay + MIN_PROVIDER_ATTEMPT_MS
             ) {
-              retried = true;
-              await wait(GEMINI_RETRY_DELAY_MS);
+              retries += 1;
+              await wait(retryDelay);
               continue;
             }
             break;

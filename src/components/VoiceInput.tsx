@@ -139,6 +139,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   const [inputLevel, setInputLevel] = useState(0);
   const [transcript, setTranscript] = useState('');
   const [staged, setStaged] = useState<SymptomId[]>([]);
+  const [suggestions, setSuggestions] = useState<SymptomId[]>([]);
   const [unmapped, setUnmapped] = useState<string[]>([]);
   const [confidence, setConfidence] = useState<ExtractionConfidence | null>(null);
   const [alreadySelected, setAlreadySelected] = useState<SymptomId[]>([]);
@@ -378,7 +379,13 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
           ? result.transcript.slice(0, MAX_TEXT_CHARS)
           : result.transcript;
       setTranscript(clipped);
-      applyResult(result.extraction, false);
+      const llmSymptoms = result.extraction.symptoms.length > 0;
+      applyResult(
+        llmSymptoms ? result.extraction : extractSymptomsLocal(clipped),
+        false,
+        clipped,
+        llmSymptoms,
+      );
       if (!clipped) {
         setNotice({ tone: 'warning', text: bn.voice.emptyTranscript });
       } else {
@@ -472,6 +479,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       return;
     }
 
+    setSuggestions([]);
     const mimeType = pickRecorderMimeType();
     if (!mimeType) {
       setNotice({ tone: 'error', text: bn.voice.unsupported });
@@ -566,6 +574,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   function onTranscriptChange(value: string): void {
     setTranscript(value);
     setStaged([]);
+    setSuggestions([]);
     setUnmapped([]);
     setConfidence(null);
     setAlreadySelected([]);
@@ -573,7 +582,12 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     setNotice(null);
   }
 
-  function applyResult(result: SymptomExtraction, usedLocal: boolean): void {
+  function applyResult(
+    result: SymptomExtraction,
+    usedLocal: boolean,
+    sourceText = transcript,
+    allowSuggestions = !usedLocal,
+  ): void {
     const existing = new Set(selected);
     const fresh = result.symptoms.filter((id) => !existing.has(id));
     const already = result.symptoms.filter((id) => existing.has(id));
@@ -581,6 +595,15 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     setAlreadySelected(already);
     setUnmapped(result.unmapped);
     setConfidence(result.confidence);
+
+    // Only the LLM answer is authoritative. The local extractor's extra finds
+    // are unselected suggestions that the user must tap; it never stages them.
+    if (!usedLocal && allowSuggestions && result.symptoms.length > 0 && sourceText.trim()) {
+      const local = extractSymptomsLocal(sourceText.trim().slice(0, MAX_TEXT_CHARS));
+      setSuggestions(local.symptoms.filter((id) => !existing.has(id) && !result.symptoms.includes(id)));
+    } else {
+      setSuggestions([]);
+    }
 
     if (usedLocal) {
       setNotice({
@@ -614,6 +637,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     setExtracting(true);
     extractionCancelledRef.current = false;
     setStaged([]);
+    setSuggestions([]);
     setUnmapped([]);
     setConfidence(null);
     setAlreadySelected([]);
@@ -625,6 +649,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let result: SymptomExtraction | null = null;
     let usedLocal = false;
+    let llmReturnedSymptoms = false;
 
     try {
       if (isOnline) {
@@ -644,13 +669,18 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       }
 
       if (extractionCancelledRef.current || !mountedRef.current) return;
+      llmReturnedSymptoms = Boolean(result && result.symptoms.length > 0);
       if (!result) {
         result = extractSymptomsLocal(text);
         usedLocal = true;
+      } else if (!llmReturnedSymptoms) {
+        // The provider answered but found nothing: show local chips normally,
+        // not as unselected suggestions.
+        result = extractSymptomsLocal(text);
       }
 
       if (!mountedRef.current) return;
-      applyResult(result, usedLocal);
+      applyResult(result, usedLocal, text, llmReturnedSymptoms && !usedLocal);
     } finally {
       window.clearTimeout(timeout);
       if (extractionAbortRef.current === controller) extractionAbortRef.current = null;
@@ -666,6 +696,18 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
       text: bn.voice.merged(formatBnNumber(staged.length, 0)),
     });
     setStaged([]);
+    setSuggestions([]);
+    setSummary(null);
+  }
+
+  function addSuggestedSymptom(id: SymptomId): void {
+    setSuggestions((previous) => previous.filter((item) => item !== id));
+    if (selected.includes(id)) {
+      setAlreadySelected((previous) => (previous.includes(id) ? previous : [...previous, id]));
+      setSummary(bn.voice.allAlready);
+      return;
+    }
+    setStaged((previous) => (previous.includes(id) ? previous : [...previous, id]));
     setSummary(null);
   }
 
@@ -673,6 +715,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     if (!manualAdd) return;
     const id = manualAdd;
     setManualAdd('');
+    setSuggestions((previous) => previous.filter((item) => item !== id));
     if (selected.includes(id) || staged.includes(id)) {
       setAlreadySelected((previous) =>
         previous.includes(id) ? previous : [...previous, id],
@@ -908,6 +951,32 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
           <button type="button" onClick={confirmMerge} className="btn-primary mt-3 !min-h-[48px] !text-sm">
             {bn.voice.confirm}
           </button>
+        </div>
+      ) : null}
+
+      {suggestions.length > 0 ? (
+        <div className="mt-3 rounded-2xl border border-dashed border-teal-700/30 bg-teal-50/60 p-3">
+          <p className="text-[11px] font-black leading-relaxed text-teal-950">
+            {bn.voice.suggestionsTitle}
+          </p>
+          <p className="mt-0.5 text-[10px] font-semibold leading-relaxed text-teal-900/80">
+            {bn.voice.suggestionsHint}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {suggestions.map((id) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => addSuggestedSymptom(id)}
+                aria-label={bn.voice.suggestionAdd(symptomCopy[id].label)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-dashed border-teal-700/40 bg-white px-3 text-[11px] font-bold text-teal-900 transition hover:border-teal-700 hover:bg-teal-50"
+              >
+                <span aria-hidden="true" className="text-teal-700">+</span>
+                <span aria-hidden="true">{symptomCopy[id].emoji}</span>
+                {symptomCopy[id].label}
+              </button>
+            ))}
+          </div>
         </div>
       ) : null}
 

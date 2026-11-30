@@ -5,6 +5,7 @@ export const GEMINI_FALLBACK_TIMEOUT_MS = 10_000;
 export const GEMINI_DEFAULT_TIMEOUT_MS = GEMINI_PRIMARY_TIMEOUT_MS;
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL_MID = 'gemini-3.6-flash';
 export const DEFAULT_GEMINI_MODEL_FALLBACK = 'gemini-3.5-flash-lite';
 
 export type GeminiThinkingLevel = 'MINIMAL' | 'LOW';

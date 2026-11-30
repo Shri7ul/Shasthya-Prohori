@@ -1,9 +1,15 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetRateLimits } from './http';
 import { resetGroqAuthState } from './groqAuth';
 import { handleVoiceIntake } from './voiceIntake';
 import { MAX_AUDIO_BYTES } from './transcribe';
-import { getProviderOrder, normalizeGeminiMime } from './voiceProviders';
+import { EXTRACTION_SYSTEM_PROMPT } from './extraction';
+import {
+  getGeminiModels,
+  getProviderOrder,
+  normalizeGeminiMime,
+  VOICE_INTAKE_SYSTEM_PROMPT,
+} from './voiceProviders';
 
 function mockJson(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
@@ -87,9 +93,42 @@ describe('provider configuration', () => {
     expect(normalizeGeminiMime('audio/x-m4a')).toBe('audio/m4a');
     expect(normalizeGeminiMime('audio/webm;codecs=opus')).toBe('audio/webm');
   });
+
+  it('tells the audio model to extract what it hears, not transcript spelling', () => {
+    expect(VOICE_INTAKE_SYSTEM_PROMPT).toContain('what you HEAR');
+    expect(VOICE_INTAKE_SYSTEM_PROMPT).toContain('ASR misspellings');
+    expect(VOICE_INTAKE_SYSTEM_PROMPT).toContain('romanized Bangla');
+    expect(VOICE_INTAKE_SYSTEM_PROMPT).toContain('pronunciation');
+    expect(VOICE_INTAKE_SYSTEM_PROMPT).toContain('Never infer a symptom that was not said');
+  });
+
+  it('tells the text model to map likely Banglish but not guess ambiguous sounds', () => {
+    expect(EXTRACTION_SYSTEM_PROMPT).toContain('ASR misspellings');
+    expect(EXTRACTION_SYSTEM_PROMPT).toContain('romanized Bangla');
+    expect(EXTRACTION_SYSTEM_PROMPT).toContain("\"জোর\" alone is ambiguous");
+    expect(EXTRACTION_SYSTEM_PROMPT).toContain('leave it unmapped');
+  });
+
+  it('uses the documented mid model by default and skips it when explicitly empty', () => {
+    const original = process.env.GEMINI_MODEL_MID;
+    try {
+      delete process.env.GEMINI_MODEL_MID;
+      expect(getGeminiModels().mid).toBe('gemini-3.6-flash');
+      process.env.GEMINI_MODEL_MID = '';
+      expect(getGeminiModels().mid).toBe('');
+    } finally {
+      if (original === undefined) delete process.env.GEMINI_MODEL_MID;
+      else process.env.GEMINI_MODEL_MID = original;
+    }
+  });
 });
 
 describe('handleVoiceIntake', () => {
+  beforeEach(() => {
+    // Legacy two-model assertions below opt out of the mid model explicitly.
+    vi.stubEnv('GEMINI_MODEL_MID', '');
+  });
+
   it('returns transcript and symptoms from one Gemini call', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     const fetchMock = vi.fn<typeof fetch>();
@@ -351,9 +390,11 @@ describe('handleVoiceIntake', () => {
         audioBytes: number;
         audioMime: string;
         durationMsClient: number | null;
+        answeredBy: string | null;
       };
     };
     expect(body.error.code).toBe('output_invalid');
+    expect(body.debug.answeredBy).toBeNull();
     expect(body.debug.audioBytes).toBe(4);
     expect(body.debug.audioMime).toBe('audio/webm');
     expect(body.debug.durationMsClient).toBe(3300);
@@ -526,9 +567,10 @@ describe('handleVoiceIntake', () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
       provider: string;
-      debug: { attempts: Array<Record<string, unknown>> };
+      debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
     };
     expect(body.provider).toBe('gemini:gemini-3.8-flash');
+    expect(body.debug.answeredBy).toBe('gemini:gemini-3.8-flash');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/models/gemini-3.8-flash:generateContent');
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/models/gemini-3.8-flash:generateContent');
@@ -552,11 +594,12 @@ describe('handleVoiceIntake', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('retries a 503 once, then moves to Flash-Lite for a second 503', async () => {
+  it('retries the primary twice, then moves to Flash-Lite after a third 503', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     vi.stubEnv('DEBUG_VOICE', '1');
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(
@@ -573,14 +616,90 @@ describe('handleVoiceIntake', () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
       provider: string;
-      debug: { attempts: Array<Record<string, unknown>> };
+      debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
     };
     expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(String(fetchMock.mock.calls[2]?.[0])).toContain(
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
       '/models/gemini-3.5-flash-lite:generateContent',
     );
-    expect(body.debug.attempts.map((attempt) => attempt.httpStatus)).toEqual([503, 503, 200]);
+    expect(body.debug.attempts.map((attempt) => attempt.httpStatus)).toEqual([
+      503, 503, 503, 200,
+    ]);
+    expect(body.debug.answeredBy).toBe('gemini:gemini-3.5-flash-lite');
+  });
+
+  it('uses the mid model after the primary retries are exhausted', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_MID', 'gemini-3.6-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(
+        geminiReply({
+          transcript: 'জ্বর আছে।',
+          symptoms: ['fever'],
+          unmapped: [],
+          confidence: 'high',
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      provider: string;
+      debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
+    };
+    expect(body.provider).toBe('gemini:gemini-3.6-flash');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
+      '/models/gemini-3.6-flash:generateContent',
+    );
+    expect(body.debug.answeredBy).toBe('gemini:gemini-3.6-flash');
+    expect(body.debug.attempts.map((attempt) => attempt.httpStatus)).toEqual([
+      503, 503, 503, 200,
+    ]);
+  });
+
+  it('continues from the mid model to Flash-Lite after a mid 503', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_MID', 'gemini-3.6-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(
+        geminiReply({
+          transcript: 'বমি হচ্ছে।',
+          symptoms: ['persistent_vomiting'],
+          unmapped: [],
+          confidence: 'medium',
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      provider: string;
+      debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
+    };
+    expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
+      '/models/gemini-3.6-flash:generateContent',
+    );
+    expect(String(fetchMock.mock.calls[4]?.[0])).toContain(
+      '/models/gemini-3.5-flash-lite:generateContent',
+    );
+    expect(body.debug.answeredBy).toBe('gemini:gemini-3.5-flash-lite');
   });
 
   it('reports an empty Gemini transcript instead of the later Groq auth failure', async () => {

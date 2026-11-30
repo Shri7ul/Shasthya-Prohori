@@ -34,6 +34,7 @@ export interface VoiceDebugInfo {
   readonly audioBytes: number;
   readonly audioMime: string;
   readonly durationMsClient: number | null;
+  readonly answeredBy: string | null;
 }
 
 export type VoiceAttemptObserver = (attempt: VoiceAttemptDiagnostic) => void;
