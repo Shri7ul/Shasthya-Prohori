@@ -24,6 +24,7 @@ import { readJson, writeJson } from '../lib/storage';
 
 const CONSENT_KEY = 'shasthya-prohori.voice-consent.v1';
 const MAX_TEXT_CHARS = 1000;
+const REQUEST_TIMEOUT_MS = 40_000;
 
 type Phase = 'idle' | 'requesting' | 'recording' | 'uploading';
 type NoticeTone = 'info' | 'success' | 'warning' | 'error';
@@ -52,6 +53,11 @@ function apiErrorCode(value: unknown): string | null {
 interface VoiceResult {
   readonly transcript: string;
   readonly extraction: SymptomExtraction;
+}
+
+function partialTranscriptFrom(value: unknown): string {
+  if (!isRecord(value) || typeof value.transcript !== 'string') return '';
+  return value.transcript.trim().slice(0, MAX_TEXT_CHARS);
 }
 
 function voiceResultFrom(value: unknown): VoiceResult | null {
@@ -133,6 +139,10 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const cancelledRef = useRef(false);
+  const processingAbortRef = useRef<AbortController | null>(null);
+  const processingCancelledRef = useRef(false);
+  const extractionAbortRef = useRef<AbortController | null>(null);
+  const extractionCancelledRef = useRef(false);
 
   function clearTimer(): void {
     if (timerRef.current !== null) {
@@ -165,6 +175,10 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     return () => {
       mountedRef.current = false;
       cancelledRef.current = true;
+      processingCancelledRef.current = true;
+      processingAbortRef.current?.abort();
+      extractionCancelledRef.current = true;
+      extractionAbortRef.current?.abort();
       clearTimer();
       const recorder = mediaRecorderRef.current;
       if (recorder && recorder.state !== 'inactive') {
@@ -184,46 +198,64 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     stopRecording();
   }, [phase, seconds]);
 
-  function fallbackFromTranscript(): boolean {
-    const text = transcript.trim().slice(0, MAX_TEXT_CHARS);
+  function fallbackFromTranscript(textOverride?: string): boolean {
+    const text = (textOverride ?? transcript).trim().slice(0, MAX_TEXT_CHARS);
     if (!text) return false;
+    if (text !== transcript) setTranscript(text);
     applyResult(extractSymptomsLocal(text), true);
     return true;
   }
 
+  function cancelProcessing(): void {
+    processingCancelledRef.current = true;
+    processingAbortRef.current?.abort();
+    setPhase('idle');
+    setNotice({ tone: 'info', text: bn.voice.processingCancelled });
+  }
+
   async function uploadAudio(blob: Blob, mimeType: string): Promise<void> {
     setPhase('uploading');
+    processingCancelledRef.current = false;
+    const controller = new AbortController();
+    processingAbortRef.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let uploadBlob = blob;
     let uploadMime = mimeType;
 
-    if (shouldTranscodeForGemini(mimeType)) {
-      setNotice({ tone: 'info', text: bn.voice.preparing });
-      try {
-        const wav = await transcodeToWav16k(blob);
-        if (wav.size > 0 && wav.size <= MAX_AUDIO_BYTES) {
-          uploadBlob = wav;
-          uploadMime = 'audio/wav';
-        }
-      } catch {
-        // Keep the original; the server maps M4A and can fall back to Groq.
-      }
-    }
-
-    if (!mountedRef.current) return;
-    setNotice({ tone: 'info', text: bn.voice.uploading });
     try {
+      if (shouldTranscodeForGemini(mimeType)) {
+        setNotice({ tone: 'info', text: bn.voice.preparing });
+        try {
+          const wav = await transcodeToWav16k(blob);
+          if (wav.size > 0 && wav.size <= MAX_AUDIO_BYTES) {
+            uploadBlob = wav;
+            uploadMime = 'audio/wav';
+          }
+        } catch {
+          // Keep the original; the server maps M4A and can fall back to Groq.
+        }
+      }
+
+      if (!mountedRef.current || processingCancelledRef.current || controller.signal.aborted) {
+        return;
+      }
+      setNotice({ tone: 'info', text: bn.voice.findingSymptoms });
       const form = new FormData();
       form.append('audio', uploadBlob, 'voice.' + fileExtensionForMime(uploadMime));
       const response = await fetch('/api/voice-intake', {
         method: 'POST',
         body: form,
-        // Worst case is 5 upstream calls × 25 s; the Node function allows 150 s.
-        signal: AbortSignal.timeout(140_000),
+        headers: { accept: 'application/json' },
+        signal: controller.signal,
       });
       const payload = await readPayload(response);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || processingCancelledRef.current) return;
       if (!response.ok) {
-        if (!fallbackFromTranscript()) {
+        const partial = partialTranscriptFrom(payload);
+        if (partial) {
+          fallbackFromTranscript(partial);
+          setNotice({ tone: 'warning', text: bn.voice.partialTranscript });
+        } else if (!fallbackFromTranscript()) {
           setNotice({ tone: 'error', text: messageForApiCode(apiErrorCode(payload)) });
         }
         return;
@@ -231,7 +263,11 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
 
       const result = voiceResultFrom(payload);
       if (!result) {
-        if (!fallbackFromTranscript()) {
+        const partial = partialTranscriptFrom(payload);
+        if (partial) {
+          fallbackFromTranscript(partial);
+          setNotice({ tone: 'warning', text: bn.voice.partialTranscript });
+        } else if (!fallbackFromTranscript()) {
           setNotice({ tone: 'error', text: bn.voice.upstream });
         }
         return;
@@ -249,14 +285,28 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         setNotice({ tone: 'success', text: bn.voice.intakeDone });
       }
     } catch {
-      if (mountedRef.current) {
+      if (!mountedRef.current || processingCancelledRef.current) return;
+      if (controller.signal.aborted) {
         if (!fallbackFromTranscript()) {
-          setNotice({ tone: 'error', text: bn.voice.upstream });
+          setNotice({ tone: 'error', text: bn.voice.clientTimeout });
         }
+        return;
+      }
+      if (!fallbackFromTranscript()) {
+        setNotice({ tone: 'error', text: bn.voice.upstream });
       }
     } finally {
+      window.clearTimeout(timeout);
+      if (processingAbortRef.current === controller) processingAbortRef.current = null;
       if (mountedRef.current) setPhase('idle');
     }
+  }
+
+  function cancelExtraction(): void {
+    extractionCancelledRef.current = true;
+    extractionAbortRef.current?.abort();
+    setExtracting(false);
+    setNotice({ tone: 'info', text: bn.voice.processingCancelled });
   }
 
   function stopRecording(): void {
@@ -430,6 +480,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     }
 
     setExtracting(true);
+    extractionCancelledRef.current = false;
     setStaged([]);
     setUnmapped([]);
     setConfidence(null);
@@ -437,33 +488,42 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
     setSummary(null);
     setNotice(null);
 
+    const controller = new AbortController();
+    extractionAbortRef.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let result: SymptomExtraction | null = null;
     let usedLocal = false;
 
-    if (isOnline) {
-      try {
-        const response = await fetch('/api/extract-symptoms', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ text }),
-          signal: AbortSignal.timeout(55_000),
-        });
-        if (response.ok) {
-          result = coerceExtraction(await readPayload(response));
+    try {
+      if (isOnline) {
+        try {
+          const response = await fetch('/api/extract-symptoms', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text }),
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            result = coerceExtraction(await readPayload(response));
+          }
+        } catch {
+          result = null;
         }
-      } catch {
-        result = null;
       }
-    }
 
-    if (!result) {
-      result = extractSymptomsLocal(text);
-      usedLocal = true;
-    }
+      if (extractionCancelledRef.current || !mountedRef.current) return;
+      if (!result) {
+        result = extractSymptomsLocal(text);
+        usedLocal = true;
+      }
 
-    if (!mountedRef.current) return;
-    applyResult(result, usedLocal);
-    setExtracting(false);
+      if (!mountedRef.current) return;
+      applyResult(result, usedLocal);
+    } finally {
+      window.clearTimeout(timeout);
+      if (extractionAbortRef.current === controller) extractionAbortRef.current = null;
+      if (mountedRef.current) setExtracting(false);
+    }
   }
 
   function confirmMerge(): void {
@@ -568,7 +628,7 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         <div className="mt-3 rounded-2xl border border-red-200 bg-red-50 p-3">
           <div className="flex items-center gap-2" role="status" aria-live="polite">
             <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" />
-            <p className="text-xs font-black text-red-900">{bn.voice.recording}</p>
+            <p className="text-xs font-black text-red-900">{bn.voice.listening}</p>
             <p className="ml-auto text-[11px] font-bold tabular-nums text-red-800">{timerText}</p>
           </div>
           <div className="mt-3 grid grid-cols-2 gap-2">
@@ -581,20 +641,26 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
           </div>
           <p className="mt-2 text-[10px] font-semibold text-red-800">{bn.voice.maxHint}</p>
         </div>
+      ) : phase === 'uploading' ? (
+        <div className="mt-3 rounded-2xl border border-teal-200 bg-teal-50 p-3" role="status" aria-live="polite">
+          <div className="flex items-center gap-2">
+            <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-teal-600" />
+            <p className="text-xs font-black text-teal-950">{bn.voice.findingSymptoms}</p>
+          </div>
+          <button type="button" onClick={cancelProcessing} className="btn-secondary mt-2 w-full">
+            {bn.voice.cancelProcessing}
+          </button>
+        </div>
       ) : (
         <button
           type="button"
           onClick={() => void startRecording()}
           disabled={!isOnline || !voiceSupported || phase !== 'idle'}
-          aria-busy={phase === 'requesting' || phase === 'uploading'}
+          aria-busy={phase === 'requesting'}
           className="btn-primary mt-3 !min-h-[48px] !text-sm"
         >
           <span aria-hidden="true">🎙️</span>
-          {phase === 'requesting'
-            ? bn.voice.requesting
-            : phase === 'uploading'
-              ? bn.voice.uploading
-              : bn.voice.record}
+          {phase === 'requesting' ? bn.voice.requesting : bn.voice.record}
         </button>
       )}
 
@@ -619,15 +685,31 @@ export default function VoiceInput({ selected, onMerge }: VoiceInputProps) {
         <p className="mt-1.5 text-[10px] font-semibold leading-relaxed text-slate-500">
           {bn.voice.typeHint}
         </p>
-        <button
-          type="button"
-          onClick={() => void runExtraction()}
-          disabled={extracting || transcript.trim().length === 0}
-          className="btn-primary mt-3 !min-h-[48px] !text-sm"
-        >
-          <span aria-hidden="true">🔎</span>
-          {extracting ? bn.voice.extracting : bn.voice.extract}
-        </button>
+        {extracting ? (
+          <div
+            className="mt-3 rounded-2xl border border-teal-200 bg-teal-50 p-3"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="flex items-center gap-2">
+              <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-teal-600" />
+              <p className="text-xs font-black text-teal-950">{bn.voice.findingSymptoms}</p>
+            </div>
+            <button type="button" onClick={cancelExtraction} className="btn-secondary mt-2 w-full">
+              {bn.voice.cancelProcessing}
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void runExtraction()}
+            disabled={transcript.trim().length === 0}
+            className="btn-primary mt-3 !min-h-[48px] !text-sm"
+          >
+            <span aria-hidden="true">🔎</span>
+            {bn.voice.extract}
+          </button>
+        )}
       </div>
 
       <div aria-live="polite" aria-atomic="true" className="mt-3 space-y-2">
