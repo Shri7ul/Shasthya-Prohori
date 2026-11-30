@@ -6,7 +6,7 @@ interface RiskCardProps {
   readonly overall: RiskLevel;
   readonly conditions: readonly ConditionAssessment[];
   readonly dangerSigns: readonly string[];
-  readonly scenarioLabel: string;
+  readonly contextLabel: string;
 }
 
 const overallPalette: Record<
@@ -51,7 +51,7 @@ function dangerLabel(sign: string): string {
     : sign;
 }
 
-export default function RiskCard({ overall, conditions, dangerSigns, scenarioLabel }: RiskCardProps) {
+export default function RiskCard({ overall, conditions, dangerSigns, contextLabel }: RiskCardProps) {
   const palette = overallPalette[overall];
   const risk = riskLevels[overall];
 
@@ -86,7 +86,7 @@ export default function RiskCard({ overall, conditions, dangerSigns, scenarioLab
           </div>
           <p className={`mt-3 text-sm font-semibold leading-relaxed ${palette.subtext}`}>{risk.summary}</p>
           <p className="mt-3 rounded-xl bg-white/60 px-3 py-2 text-[11px] font-semibold text-slate-600">
-            {bn.result.contextLine(scenarioLabel)}
+            {bn.result.contextLine(contextLabel)}
           </p>
         </div>
       </section>

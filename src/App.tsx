@@ -4,6 +4,7 @@ import Disclaimer from './components/Disclaimer';
 import ScenarioSwitcher from './components/ScenarioSwitcher';
 import { bn } from './i18n/bn';
 import { useSentinel } from './lib/flow';
+import { contextSourceLabel } from './lib/sourceLabel';
 import Home from './pages/Home';
 import Location from './pages/Location';
 import Result from './pages/Result';
@@ -76,7 +77,7 @@ function NotFound() {
 }
 
 function Layout() {
-  const { state } = useSentinel();
+  const { state, weather, contextSource } = useSentinel();
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -93,7 +94,9 @@ function Layout() {
       </main>
       <AppFooter />
       <span className="sr-only" aria-live="polite">
-        {bn.result.contextLine(bn.scenario.options[state.scenarioId].label)}
+        {bn.result.contextLine(
+          contextSourceLabel(contextSource, weather, bn.scenario.options[state.scenarioId].label),
+        )}
       </span>
     </div>
   );

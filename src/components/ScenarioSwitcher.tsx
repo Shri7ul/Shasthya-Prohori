@@ -3,9 +3,10 @@ import { createPortal } from 'react-dom';
 import { SCENARIO_IDS } from '../data';
 import { bn } from '../i18n/bn';
 import { useSentinel } from '../lib/flow';
+import { todayInDhaka } from '../lib/weather';
 
 export default function ScenarioSwitcher() {
-  const { state, setScenario } = useSentinel();
+  const { state, setScenario, setAsOfDate, setUpazila } = useSentinel();
   const [open, setOpen] = useState(false);
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -60,49 +61,155 @@ export default function ScenarioSwitcher() {
               </button>
             </div>
 
-            <div role="radiogroup" aria-labelledby={titleId} className="mt-4 space-y-2">
-              {SCENARIO_IDS.map((scenarioId) => {
-                const active = state.scenarioId === scenarioId;
-                const copy = bn.scenario.options[scenarioId];
-                const optionClass = active
-                  ? 'border-teal-600 bg-teal-50 shadow-sm'
-                  : 'border-slate-200 bg-white hover:border-teal-300 hover:bg-teal-50/40';
-                const checkClass = active
-                  ? 'border-teal-700 bg-teal-700 text-white'
-                  : 'border-slate-300 bg-white text-transparent';
-                const labelClass = active ? 'text-teal-950' : 'text-ink';
-                return (
+            <div className="mt-4 space-y-4">
+              <section aria-labelledby="live-context-title">
+                <h3 id="live-context-title" className="text-xs font-black uppercase tracking-wider text-slate-500">
+                  {bn.scenario.liveTitle}
+                </h3>
+                <div className="mt-2 space-y-2">
                   <button
-                    key={scenarioId}
                     type="button"
-                    role="radio"
-                    aria-checked={active}
+                    aria-pressed={!state.demoMode && state.asOfDate === null}
                     onClick={() => {
-                      setScenario(scenarioId);
+                      setAsOfDate(null);
                       setOpen(false);
                     }}
-                    className={`flex w-full items-center gap-3 rounded-2xl border-2 p-3 text-left transition ${optionClass}`}
+                    className={`flex w-full items-center gap-3 rounded-2xl border-2 p-3 text-left transition ${
+                      !state.demoMode && state.asOfDate === null
+                        ? 'border-teal-600 bg-teal-50 shadow-sm'
+                        : 'border-slate-200 bg-white hover:border-teal-300 hover:bg-teal-50/40'
+                    }`}
                   >
                     <span
                       aria-hidden="true"
-                      className={`grid h-5 w-5 shrink-0 place-items-center rounded-full border text-[10px] font-black ${checkClass}`}
+                      className={`grid h-5 w-5 shrink-0 place-items-center rounded-full border text-[10px] font-black ${
+                        !state.demoMode && state.asOfDate === null
+                          ? 'border-teal-700 bg-teal-700 text-white'
+                          : 'border-slate-300 bg-white text-transparent'
+                      }`}
                     >
                       ✓
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className={`block text-sm font-bold ${labelClass}`}>
-                        {copy.label}
+                      <span className="block text-sm font-bold text-ink">{bn.scenario.live}</span>
+                      <span className="mt-0.5 block text-[11px] font-semibold text-slate-500">
+                        {bn.scenario.liveDetail}
                       </span>
-                      <span className="mt-0.5 block text-[11px] font-semibold text-slate-500">{copy.detail}</span>
                     </span>
-                    {active ? (
-                      <span className="rounded-full bg-teal-700 px-2 py-1 text-[9px] font-black text-white">
-                        {bn.scenario.activeLabel}
-                      </span>
-                    ) : null}
                   </button>
-                );
-              })}
+
+                  <label
+                    htmlFor="historical-date"
+                    className="block rounded-2xl border-2 border-slate-200 bg-white p-3"
+                  >
+                    <span className="block text-sm font-bold text-ink">{bn.scenario.historical}</span>
+                    <span className="mt-0.5 block text-[11px] font-semibold text-slate-500">
+                      {bn.scenario.historicalDetail}
+                    </span>
+                    <span className="mt-2 block text-[10px] font-bold text-slate-500">
+                      {bn.scenario.dateLabel}
+                    </span>
+                    <input
+                      id="historical-date"
+                      type="date"
+                      min="1984-01-01"
+                      max={todayInDhaka()}
+                      value={state.asOfDate ?? ''}
+                      onChange={(event) => {
+                        setAsOfDate(event.target.value || null);
+                      }}
+                      className="mt-1 min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-ink focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-200"
+                    />
+                  </label>
+                </div>
+              </section>
+
+              <section aria-labelledby="preset-title">
+                <h3 id="preset-title" className="text-xs font-black uppercase tracking-wider text-slate-500">
+                  {bn.scenario.presetTitle}
+                </h3>
+                <div className="mt-2 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUpazila('sylhet-sadar');
+                      setAsOfDate('2022-06-30');
+                      setOpen(false);
+                    }}
+                    className="w-full rounded-2xl border border-sky-200 bg-sky-50/70 p-3 text-left transition hover:border-sky-400"
+                  >
+                    <span className="block text-sm font-bold text-sky-950">{bn.scenario.presets.sylhet2022.label}</span>
+                    <span className="mt-0.5 block text-[11px] font-semibold text-slate-500">
+                      {bn.scenario.presets.sylhet2022.detail}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUpazila('sunamganj-sadar');
+                      setAsOfDate('2022-06-29');
+                      setOpen(false);
+                    }}
+                    className="w-full rounded-2xl border border-sky-200 bg-sky-50/70 p-3 text-left transition hover:border-sky-400"
+                  >
+                    <span className="block text-sm font-bold text-sky-950">{bn.scenario.presets.sunamganj2022.label}</span>
+                    <span className="mt-0.5 block text-[11px] font-semibold text-slate-500">
+                      {bn.scenario.presets.sunamganj2022.detail}
+                    </span>
+                  </button>
+                </div>
+              </section>
+
+              <section aria-labelledby="demo-context-title">
+                <h3 id="demo-context-title" className="text-xs font-black uppercase tracking-wider text-slate-500">
+                  {bn.scenario.button}
+                </h3>
+                <p className="mt-1 text-[10px] font-semibold leading-relaxed text-slate-500">{bn.scenario.hint}</p>
+                <div role="radiogroup" aria-labelledby="demo-context-title" className="mt-2 space-y-2">
+                  {SCENARIO_IDS.map((scenarioId) => {
+                    const active = state.demoMode && state.scenarioId === scenarioId;
+                    const copy = bn.scenario.options[scenarioId];
+                    const optionClass = active
+                      ? 'border-teal-600 bg-teal-50 shadow-sm'
+                      : 'border-slate-200 bg-white hover:border-teal-300 hover:bg-teal-50/40';
+                    const checkClass = active
+                      ? 'border-teal-700 bg-teal-700 text-white'
+                      : 'border-slate-300 bg-white text-transparent';
+                    const labelClass = active ? 'text-teal-950' : 'text-ink';
+                    return (
+                      <button
+                        key={scenarioId}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => {
+                          setScenario(scenarioId);
+                          setOpen(false);
+                        }}
+                        className={`flex w-full items-center gap-3 rounded-2xl border-2 p-3 text-left transition ${optionClass}`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`grid h-5 w-5 shrink-0 place-items-center rounded-full border text-[10px] font-black ${checkClass}`}
+                        >
+                          ✓
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className={`block text-sm font-bold ${labelClass}`}>
+                            {copy.label}
+                          </span>
+                          <span className="mt-0.5 block text-[11px] font-semibold text-slate-500">{copy.detail}</span>
+                        </span>
+                        {active ? (
+                          <span className="rounded-full bg-teal-700 px-2 py-1 text-[9px] font-black text-white">
+                            {bn.scenario.activeLabel}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
             </div>
           </div>
         </div>,

@@ -149,9 +149,12 @@ export const bn = {
     offline: 'অফলাইন',
     record: 'রেকর্ড শুরু করুন',
     requesting: 'মাইকের অনুমতি চাওয়া হচ্ছে…',
+    listening: 'শুনছি…',
     recording: 'রেকর্ডিং চলছে…',
+    findingSymptoms: 'লক্ষণ খুঁজছি…',
     stop: 'থামান',
     cancel: 'বাতিল',
+    cancelProcessing: 'প্রক্রিয়া বাতিল করুন',
     preparing: 'অডিও পাঠানোর জন্য প্রস্তুত করা হচ্ছে…',
     uploading: 'কণ্ঠ লেখায় বদলে লক্ষণ খোঁজা হচ্ছে…',
     maxHint: 'সর্বোচ্চ ৩০ সেকেন্ড। আমরা অডিও সংরক্ষণ করি না।',
@@ -164,6 +167,9 @@ export const bn = {
     recError: 'রেকর্ডিংয়ে সমস্যা হয়েছে। আবার চেষ্টা করুন বা লিখে বলুন।',
     empty: 'কোনো শব্দ রেকর্ড হয়নি। আবার চেষ্টা করুন বা লিখে বলুন।',
     cancelled: 'রেকর্ডিং বাতিল হয়েছে।',
+    processingCancelled: 'অনুরোধ বাতিল হয়েছে। লেখা ও লক্ষণ অপরিবর্তিত আছে।',
+    partialTranscript: 'কণ্ঠের অংশ লেখা পাওয়া গেছে। লেখাটি দেখে আবার “লক্ষণ খুঁজুন” চাপুন।',
+    clientTimeout: 'সেবা ৪০ সেকেন্ডের মধ্যে উত্তর দেয়নি। আবার চেষ্টা করুন বা লিখে বলুন।',
     limitReached: '৩০ সেকেন্ড পূর্ণ হয়েছে। লেখা তৈরি হচ্ছে…',
     tooLarge: 'অডিও অনেক বড় হয়ে গেছে। ছোট করে আবার বলুন।',
     rateLimited: 'এখন অনেক বেশি অনুরোধ হয়েছে। একটু পরে চেষ্টা করুন বা লিখে বলুন।',
@@ -223,7 +229,9 @@ export const bn = {
   result: {
     title: 'আপনার ঝুঁকির ফলাফল',
     overall: 'সামগ্রিক ঝুঁকি',
-    contextLine: (scenario: string): string => `এখনকার ডেমো পরিস্থিতি: ${scenario}`,
+    contextLine: (source: string): string => `তথ্যসূত্র: ${source}`,
+    weatherExplanation: (days: string, status: string): string => `Open-Meteo-র নদীর তথ্য অনুযায়ী বন্যার সর্বোচ্চ প্রবাহ ${days} দিন আগে ছিল; এখন অবস্থা: ${status}।`,
+    weatherRising: (status: string): string => `Open-Meteo-র নদীর তথ্য অনুযায়ী এখন অবস্থা: ${status}।`,
     dangerTitle: 'জরুরি বিপদচিহ্ন',
     dangerEmoji: '🚨',
     areaLine: (district: string, upazila: string): string => `${district} জেলা · ${upazila} উপজেলা`,
@@ -254,11 +262,65 @@ export const bn = {
     clinicTypeEmoji: { hospital: '🏥', clinic: '🩺', pharmacy: '💊' },
     demoStockNote: 'ডেমো মজুদ — বাস্তব তথ্য নয়।',
   },
+  weather: {
+    title: 'আবহাওয়া ও বন্যার তথ্য',
+    source: {
+      live: 'লাইভ আবহাওয়া',
+      historical: (date: string): string => `ঐতিহাসিক: ${date}`,
+      historicalShort: 'ঐতিহাসিক তথ্য',
+      cached: (age: string): string => `পুরনো তথ্য: ${age} আগের`,
+      demo: (scenario: string): string => `ডেমো মোড: ${scenario}`,
+      fallback: 'ডেমো (লাইভ তথ্য নেই)',
+      loading: 'লাইভ তথ্য আনা হচ্ছে…',
+    },
+    rain7d: 'গত ৭ দিনের বৃষ্টি',
+    river: 'নদীর অবস্থা',
+    riverStatus: {
+      normal: 'স্বাভাবিক',
+      rising: 'বাড়ছে',
+      flooding: 'বন্যা চলছে',
+      receding: (days: string): string => `বন্যা কমেছে — ${days} দিন আগে`,
+      unknown: 'তথ্য নেই',
+    },
+    basis: {
+      'river+rain': 'নদী ও বৃষ্টির তথ্য',
+      'rain-only': 'শুধু বৃষ্টির তথ্য',
+      unavailable: 'তথ্য পাওয়া যায়নি',
+    },
+    fetchedAt: (date: string): string => `হালনাগাদ: ${date}`,
+    retrievedAt: (date: string): string => `সংগ্রহ: ${date}`,
+    loading: 'আবহাওয়ার তথ্য আসছে…',
+    unavailable: 'এই এলাকার লাইভ তথ্য পাওয়া যায়নি। ডেমো পরিস্থিতি দেখানো হচ্ছে।',
+    rainOnlyNote: 'নদীর পানি তথ্য পাওয়া যায়নি; শুধু বৃষ্টির তথ্য ব্যবহার হয়েছে।',
+    noRainNote: 'বৃষ্টির তথ্য পাওয়া যায়নি; শুধু নদীর তথ্য ব্যবহার হয়েছে।',
+    noData: 'এই সময়ের জন্য আবহাওয়ার তথ্য পাওয়া যায়নি।',
+    noClearPeak: (peak: string, date: string, baseline: string): string => `৩০ দিনের মধ্যমা ${baseline}, সর্বোচ্চ ${peak} ঘনমিটার/সেকেন্ড (${date}); ২ গুণ শিখরের শর্ত পূরণ হয়নি। কাছের অন্য উপজেলা বা অন্য তারিখ চেষ্টা করুন।`,
+    demoNote: 'এটি ডেমো মান; বাস্তব আবহাওয়া নয়।',
+    assumptionNote: 'বন্যার থ্রেশহোল্ডগুলো এখনো যাচাই করা হয়নি; এটি শুধু সতর্কতার ইঙ্গিত।',
+    attribution: 'Weather data by Open-Meteo.com',
+  },
   scenario: {
-    button: 'ডেমো',
+    button: 'ডেমো মোড',
     emoji: '⚙️',
-    title: 'পরিস্থিতি বদলান',
-    hint: 'বন্যা ও বৃষ্টির অনুমান বদলে ফলাফল দেখুন। এটি ডেমো নিয়ন্ত্রণ।',
+    title: 'পরিস্থিতি ও তারিখ',
+    hint: 'ডিফল্ট লাইভ Open-Meteo তথ্য। বন্যা/বৃষ্টির অনুমান বদলাতে চাইলে ডেমো মোড বেছে নিন।',
+    liveTitle: 'লাইভ ও ঐতিহাসিক তথ্য',
+    live: 'লাইভ আবহাওয়া (স্বয়ংক্রিয়)',
+    liveDetail: 'নির্বাচিত উপজেলার সাম্প্রতিক ৩০ দিনের নদী ও ১৪ দিনের বৃষ্টি।',
+    historical: 'ঐতিহাসিক তারিখ',
+    historicalDetail: 'নির্বাচিত দিনের আগের ৩০ দিনের নদী ও ১৪ দিনের বৃষ্টি।',
+    dateLabel: 'তারিখ বেছে নিন',
+    presetTitle: 'সংরক্ষিত ঐতিহাসিক দৃশ্য',
+    presets: {
+      sylhet2022: {
+        label: 'সিলেট, জুন ২০২২ বন্যার ১০ দিন পর',
+        detail: 'সিলেট সদর · ৩০ জুন ২০২২ · সর্বোচ্চ ২৪.৯৪ ঘনমিটার/সেকেন্ড (২০ জুন)',
+      },
+      sunamganj2022: {
+        label: 'সুনামগঞ্জ, জুন ২০২২ বন্যার ১০ দিন পর',
+        detail: 'সুনামগঞ্জ সদর · ২৯ জুন ২০২২ · সর্বোচ্চ ১,৭৩৬.৮ ঘনমিটার/সেকেন্ড (১৯ জুন)',
+      },
+    },
     close: 'বন্ধ করুন',
     activeLabel: 'সক্রিয় পরিস্থিতি',
     options: {
@@ -336,4 +398,21 @@ export function formatBnDateTime(isoDate: string): string {
     .trim();
 
   return `${datePart}, ${period} ${timePart}`;
+}
+
+export function formatBnDate(isoDate: string): string {
+  const date = new Date(isoDate + 'T00:00:00Z');
+  if (Number.isNaN(date.getTime())) return isoDate;
+  return new Intl.DateTimeFormat('bn-BD', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(date);
+}
+
+export function formatBnCacheAge(hours: number): string {
+  if (!Number.isFinite(hours) || hours < 1) return 'কয়েক মিনিট';
+  if (hours < 24) return formatBnNumber(Math.max(1, Math.round(hours)), 0) + ' ঘণ্টা';
+  return formatBnNumber(Math.floor(hours / 24), 0) + ' দিন';
 }

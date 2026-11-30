@@ -3,14 +3,16 @@ import { Link, useNavigate } from 'react-router-dom';
 import ClinicList from '../components/ClinicList';
 import RiskCard from '../components/RiskCard';
 import StepIndicator from '../components/StepIndicator';
+import WeatherCard from '../components/WeatherCard';
 import { clinics } from '../data';
 import { assessment } from '../engine/score';
 import { bn, districtCopy, formatBnNumber } from '../i18n/bn';
 import { useSentinel } from '../lib/flow';
 import { nearestClinics } from '../lib/geo';
+import { contextSourceLabel } from '../lib/sourceLabel';
 
 export default function Result() {
-  const { state, selectedUpazila, floodContext, resetFlow } = useSentinel();
+  const { state, selectedUpazila, floodContext, weather, contextSource, resetFlow } = useSentinel();
   const navigate = useNavigate();
 
   const result = useMemo(
@@ -25,6 +27,21 @@ export default function Result() {
 
   const selectedDistrictName = state.districtId ? districtCopy[state.districtId].name : null;
   const scenarioLabel = bn.scenario.options[state.scenarioId].label;
+  const contextLabel = contextSourceLabel(contextSource, weather, scenarioLabel);
+  const weatherExplanation = useMemo(() => {
+    const snapshot = weather.snapshot;
+    if (!snapshot || !['live', 'historical', 'cached'].includes(contextSource)) return null;
+    if (snapshot.context.basis !== 'river+rain') return null;
+    const days = snapshot.context.daysSinceFloodPeak;
+    if (days !== null) {
+      const status = snapshot.context.floodActive
+        ? bn.weather.riverStatus.flooding
+        : bn.weather.riverStatus.receding(formatBnNumber(days, 0));
+      return bn.result.weatherExplanation(formatBnNumber(days, 0), status);
+    }
+    if (snapshot.river.status === 'rising') return bn.result.weatherRising(bn.weather.riverStatus.rising);
+    return null;
+  }, [weather.snapshot, contextSource]);
 
   const handleRestart = (): void => {
     resetFlow();
@@ -46,17 +63,30 @@ export default function Result() {
         ) : null}
       </header>
 
+      <WeatherCard
+        weather={weather}
+        source={contextSource}
+        context={floodContext}
+        scenarioLabel={scenarioLabel}
+      />
+
       <RiskCard
         overall={result.overall}
         conditions={result.conditions}
         dangerSigns={result.dangerSigns}
-        scenarioLabel={scenarioLabel}
+        contextLabel={contextLabel}
       />
 
       <section aria-labelledby="why-title" className="surface-card mt-6 p-4">
         <h2 id="why-title" className="text-lg font-black text-ink">{bn.result.whyTitle}</h2>
         <p className="mt-1 text-[11px] font-semibold leading-relaxed text-slate-500">{bn.result.whyHint}</p>
         <ul className="mt-3 space-y-2">
+          {weatherExplanation ? (
+            <li className="flex items-start gap-2 text-[12px] font-medium leading-relaxed text-slate-700">
+              <span aria-hidden="true" className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500" />
+              <span>{weatherExplanation}</span>
+            </li>
+          ) : null}
           {result.explanationBn.map((line) => (
             <li key={line} className="flex items-start gap-2 text-[12px] font-medium leading-relaxed text-slate-700">
               <span aria-hidden="true" className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-teal-500" />
