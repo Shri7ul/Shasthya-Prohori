@@ -46,19 +46,20 @@ function extractionResponse(): Response {
 
 function geminiTextResponse(): Response {
   return mockJson({
-    steps: [
+    candidates: [
       {
-        type: 'model_output',
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              symptoms: ['fever', 'headache'],
-              unmapped: [],
-              confidence: 'high',
-            }),
-          },
-        ],
+        content: {
+          parts: [
+            {
+              text: JSON.stringify({
+                symptoms: ['fever', 'headache'],
+                unmapped: [],
+                confidence: 'high',
+              }),
+            },
+          ],
+        },
+        finishReason: 'STOP',
       },
     ],
   });
@@ -126,7 +127,23 @@ describe('handleExtract', () => {
       unmapped: [],
       confidence: 'high',
     });
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/v1beta/interactions');
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      '/v1beta/models/gemini-3.8-flash:generateContent',
+    );
+    const request = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+      systemInstruction: unknown;
+      contents: unknown;
+      generationConfig: {
+        responseMimeType: string;
+        responseSchema: unknown;
+        thinkingConfig: { thinkingLevel: string };
+      };
+    };
+    expect(request.systemInstruction).toBeTruthy();
+    expect(request.contents).toBeTruthy();
+    expect(request.generationConfig.responseMimeType).toBe('application/json');
+    expect(request.generationConfig.responseSchema).toBeTruthy();
+    expect(request.generationConfig.thinkingConfig.thinkingLevel).toBe('LOW');
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

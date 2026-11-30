@@ -1,7 +1,12 @@
 import type { SymptomExtraction } from '../src/engine/types';
-import { GeminiRequestError, DEFAULT_GEMINI_MODEL } from './gemini';
+import { AttemptBudget, VOICE_TOTAL_BUDGET_MS } from './budget';
+import {
+  GeminiRequestError,
+  DEFAULT_GEMINI_MODEL,
+  GEMINI_PRIMARY_TIMEOUT_MS,
+} from './gemini';
 import { geminiExtractSymptoms } from './geminiExtract';
-import { groqFetch } from './groq';
+import { groqFetch, GROQ_TIMEOUT_MS } from './groq';
 import {
   EXTRACTION_SYSTEM_PROMPT,
   extractionJsonSchema,
@@ -11,7 +16,7 @@ import {
 import { envValue } from './http';
 import { ProviderError } from './providerError';
 
-const DEFAULT_GROQ_LLM_MODEL = 'openai/gpt-oss-20b';
+export const DEFAULT_GROQ_LLM_MODEL = 'openai/gpt-oss-20b';
 
 export interface TextExtractionResult {
   readonly data: SymptomExtraction;
@@ -30,10 +35,11 @@ function asProviderError(error: unknown): ProviderError {
   return new ProviderError('Text extraction provider failed.');
 }
 
-async function groqExtractSymptoms(
+export async function groqExtractSymptoms(
   text: string,
   apiKey: string,
   model: string,
+  timeoutMs = GROQ_TIMEOUT_MS,
 ): Promise<SymptomExtraction> {
   const upstreamBody = {
     model,
@@ -66,6 +72,7 @@ async function groqExtractSymptoms(
         body: JSON.stringify(upstreamBody),
       },
       apiKey,
+      timeoutMs,
     );
   } catch {
     throw new ProviderError('Groq extraction request failed.');
@@ -100,6 +107,7 @@ async function groqExtractSymptoms(
 
 export async function extractSymptomsFromText(
   text: string,
+  totalTimeoutMs = VOICE_TOTAL_BUDGET_MS,
 ): Promise<TextExtractionResult> {
   const geminiKey = envValue('GEMINI_API_KEY');
   const groqKey = envValue('GROQ_API_KEY');
@@ -107,31 +115,46 @@ export async function extractSymptomsFromText(
     throw new ProviderError('Symptom extraction is not configured.');
   }
 
+  const budget = new AttemptBudget(totalTimeoutMs);
   let geminiFailure: ProviderError | null = null;
-  if (geminiKey) {
+
+  if (geminiKey && budget.canStart()) {
     const model = envValue('GEMINI_MODEL') ?? DEFAULT_GEMINI_MODEL;
-    try {
-      const data = await geminiExtractSymptoms(text, geminiKey, model);
-      return { data, provider: `gemini:${model}` };
-    } catch (error) {
-      geminiFailure = asProviderError(error);
+    const timeoutMs = budget.nextTimeout(GEMINI_PRIMARY_TIMEOUT_MS);
+    if (timeoutMs > 0) {
+      try {
+        const data = await geminiExtractSymptoms(text, geminiKey, model, timeoutMs);
+        return { data, provider: `gemini:${model}` };
+      } catch (error) {
+        geminiFailure = asProviderError(error);
+      }
     }
   }
 
-  if (groqKey) {
+  if (groqKey && budget.canStart()) {
     const model = envValue('GROQ_LLM_MODEL') ?? DEFAULT_GROQ_LLM_MODEL;
-    try {
-      const data = await groqExtractSymptoms(text, groqKey, model);
-      return { data, provider: `groq:${model}` };
-    } catch (error) {
-      const groqFailure = asProviderError(error);
-      throw new ProviderError(
-        'Text extraction providers failed.',
-        Boolean(geminiFailure?.rateLimited) || groqFailure.rateLimited,
-        geminiFailure?.retryAfter ?? groqFailure.retryAfter,
-      );
+    const timeoutMs = budget.nextTimeout(GROQ_TIMEOUT_MS);
+    if (timeoutMs > 0) {
+      try {
+        const data = await groqExtractSymptoms(text, groqKey, model, timeoutMs);
+        return { data, provider: `groq:${model}` };
+      } catch (error) {
+        const groqFailure = asProviderError(error);
+        throw new ProviderError(
+          'Text extraction providers failed.',
+          Boolean(geminiFailure?.rateLimited) || groqFailure.rateLimited,
+          geminiFailure?.retryAfter ?? groqFailure.retryAfter,
+        );
+      }
     }
   }
 
-  throw geminiFailure ?? new ProviderError('Text extraction providers failed.');
+  if (geminiFailure) {
+    throw new ProviderError(
+      'Text extraction providers failed.',
+      geminiFailure.rateLimited,
+      geminiFailure.retryAfter,
+    );
+  }
+  throw new ProviderError('Text extraction providers failed.');
 }

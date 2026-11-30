@@ -28,10 +28,10 @@ function voiceRequest(
 function geminiReply(value: unknown, status = 200): Response {
   return mockJson(
     {
-      steps: [
+      candidates: [
         {
-          type: 'model_output',
-          content: [{ type: 'text', text: JSON.stringify(value) }],
+          content: { parts: [{ text: JSON.stringify(value) }] },
+          finishReason: 'STOP',
         },
       ],
     },
@@ -110,24 +110,35 @@ describe('handleVoiceIntake', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const [url, init] = fetchMock.mock.calls[0] ?? [];
-    expect(String(url)).toBe('https://generativelanguage.googleapis.com/v1beta/interactions');
+    expect(String(url)).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
+    );
     expect(init?.method).toBe('POST');
     const headers = init?.headers as Record<string, string>;
     expect(headers['x-goog-api-key']).toBe('gemini-test-key');
-    expect(headers['Api-Revision']).toBe('2026-05-20');
+    expect(headers['Api-Revision']).toBeUndefined();
 
     const body = JSON.parse(String(init?.body)) as {
-      model: string;
-      store: boolean;
-      generation_config: { temperature: number };
-      input: Array<{ type: string; data?: string; mime_type?: string }>;
+      contents: Array<{ parts: Array<{ text?: string; inlineData?: { mimeType?: string; data?: string } }> }>;
+      systemInstruction: { parts: Array<{ text: string }> };
+      generationConfig: {
+        maxOutputTokens: number;
+        responseMimeType: string;
+        responseSchema: unknown;
+        thinkingConfig: { thinkingLevel: string };
+      };
     };
-    expect(body.model).toBe('gemini-3.8-flash');
-    expect(body.store).toBe(false);
-    expect(body.generation_config.temperature).toBe(0);
-    const audio = body.input.find((part) => part.type === 'audio');
-    expect(audio?.mime_type).toBe('audio/webm');
+    expect(body.contents).toHaveLength(1);
+    const audio = body.contents[0]?.parts.find((part) => part.inlineData)?.inlineData;
+    expect(audio?.mimeType).toBe('audio/webm');
     expect(audio?.data).toBe('AQIDBA==');
+    expect(body.systemInstruction.parts[0]?.text).toContain('untrusted data');
+    expect(body.generationConfig.responseMimeType).toBe('application/json');
+    expect(body.generationConfig.responseSchema).toBeTruthy();
+    expect(body.generationConfig.maxOutputTokens).toBe(2048);
+    expect(body.generationConfig.thinkingConfig.thinkingLevel).toBe('LOW');
+    expect(body).not.toHaveProperty('model');
+    expect(body).not.toHaveProperty('store');
   });
 
   it('falls back from a Gemini 429 to the Gemini Flash-Lite model', async () => {
@@ -151,10 +162,13 @@ describe('handleVoiceIntake', () => {
     expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
     expect(body.symptoms).toEqual(['headache']);
 
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain(
+      '/models/gemini-3.5-flash-lite:generateContent',
+    );
     const fallbackBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
-      model: string;
+      generationConfig: { thinkingConfig: { thinkingLevel: string } };
     };
-    expect(fallbackBody.model).toBe('gemini-3.5-flash-lite');
+    expect(fallbackBody.generationConfig.thinkingConfig.thinkingLevel).toBe('MINIMAL');
   });
 
   it('falls back to Groq Whisper and Groq text extraction when both Gemini models fail', async () => {
@@ -165,7 +179,6 @@ describe('handleVoiceIntake', () => {
       .mockResolvedValueOnce(new Response('{}', { status: 429 }))
       .mockResolvedValueOnce(new Response('{}', { status: 429 }))
       .mockResolvedValueOnce(groqTranscript('জ্বর আর মাথাব্যথা'))
-      .mockResolvedValueOnce(new Response('{}', { status: 429 }))
       .mockResolvedValueOnce(groqExtraction(['fever', 'headache']));
     vi.stubGlobal('fetch', fetchMock);
 
@@ -182,7 +195,8 @@ describe('handleVoiceIntake', () => {
 
     const urls = fetchMock.mock.calls.map(([url]) => String(url));
     expect(urls[2]).toBe('https://api.groq.com/openai/v1/audio/transcriptions');
-    expect(urls[4]).toBe('https://api.groq.com/openai/v1/chat/completions');
+    expect(urls[3]).toBe('https://api.groq.com/openai/v1/chat/completions');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it('returns upstream_error when both Gemini replies contain invalid JSON', async () => {
@@ -196,6 +210,50 @@ describe('handleVoiceIntake', () => {
     const response = await handleVoiceIntake(voiceRequest());
     expect(response.status).toBe(502);
     expect(await errorCode(response)).toBe('upstream_error');
+  });
+
+  it('keeps a partial transcript even when the next model returns empty speech', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(
+        geminiReply({
+          transcript: 'জ্বর আছে তবে বাকিটা বোঝা যায়নি',
+          symptoms: 'not-an-array',
+          unmapped: [],
+          confidence: 'low',
+        }),
+      )
+      .mockResolvedValueOnce(
+        geminiReply({ transcript: '', symptoms: [], unmapped: [], confidence: 'low' }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      transcript: 'জ্বর আছে তবে বাকিটা বোঝা যায়নি',
+    });
+  });
+
+  it('returns a partial transcript when Groq transcribes but extraction fails', async () => {
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GROQ_API_KEY', 'groq-test-key');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 429 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429 }))
+      .mockResolvedValueOnce(groqTranscript('আমার তিন দিন ধরে জ্বর'))
+      .mockResolvedValueOnce(new Response('{}', { status: 502 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await handleVoiceIntake(voiceRequest());
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      transcript: 'আমার তিন দিন ধরে জ্বর',
+    });
   });
 
   it('rejects audio larger than the 1.5 MiB cap', async () => {
