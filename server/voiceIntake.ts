@@ -9,12 +9,11 @@ import {
   methodNotAllowed,
 } from './http';
 import { AttemptBudget, MIN_PROVIDER_ATTEMPT_MS, VOICE_TOTAL_BUDGET_MS } from './budget';
-import {
-  GeminiRequestError,
-  GEMINI_FALLBACK_TIMEOUT_MS,
-  GEMINI_PRIMARY_TIMEOUT_MS,
-} from './gemini';
+import { GeminiRequestError } from './gemini';
 import { isGroqAuthRejected } from './groqAuth';
+import { raceWithPreference } from './hedge';
+import { geminiCircuitBreaker } from './voiceCircuitBreaker';
+import { isBreakerStatus, isRetryableVoiceStatus, VOICE_POLICY } from './voicePolicy';
 import { ProviderError } from './providerError';
 import { MIME_EXTENSIONS, MAX_AUDIO_BYTES } from './transcribe';
 import { DEFAULT_GROQ_LLM_MODEL } from './textExtraction';
@@ -56,13 +55,16 @@ const OUTCOME_PRIORITY: Readonly<Record<ResponseOutcome, number>> = {
   empty_transcript: 4,
 };
 
-const GEMINI_RETRY_DELAYS_MS = [800, 1600] as const;
-
 interface AttemptFailure {
   retryAfter: string | null;
   partialTranscript: string | null;
   kind: VoiceErrorKind;
 }
+
+type GeminiOutcome =
+  | { readonly kind: 'draft'; readonly draft: VoiceDraft; readonly provider: string }
+  | { readonly kind: 'empty'; readonly provider: string }
+  | { readonly kind: 'failure'; readonly provider: string };
 
 function failureFor(error: unknown): AttemptFailure {
   if (error instanceof GeminiRequestError) {
@@ -87,12 +89,20 @@ function failureFor(error: unknown): AttemptFailure {
 }
 
 function isRetryableGemini(error: unknown): boolean {
-  // Retry only explicit transient HTTP failures on the primary model. A
-  // timeout has already spent its full attempt budget; retrying it would
-  // starve the mid/Lite fallbacks. Timeouts therefore move down the chain.
+  // Retry only a fast transient HTTP failure, and only once. A timeout has
+  // already spent its full attempt budget, so it moves down the chain.
   return error instanceof GeminiRequestError &&
     error.kind === 'http_error' &&
-    (error.status === 500 || error.status === 503);
+    isRetryableVoiceStatus(error.status);
+}
+
+function breakerFailureReason(error: unknown): string | null {
+  if (!(error instanceof GeminiRequestError)) return null;
+  if (error.kind === 'timeout' && VOICE_POLICY.circuitBreaker.countTimeout) return 'timeout';
+  if (error.kind === 'http_error' && isBreakerStatus(error.status)) {
+    return `http_${error.status}`;
+  }
+  return null;
 }
 
 function outcomeFor(kind: VoiceErrorKind): ResponseOutcome {
@@ -210,17 +220,21 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
       }
     : undefined;
   let answeredBy: string | null = null;
+  const models = getGeminiModels();
+  const geminiModels = [models.primary, models.mid, models.fallback].filter(
+    (model, index, all) => model.length > 0 && all.indexOf(model) === index,
+  );
   const debugInfo = (): VoiceDebugInfo => ({
     attempts,
     audioBytes: bytes.byteLength,
     audioMime: mime,
     durationMsClient,
     answeredBy,
+    breakers: geminiModels.map((model) => geminiCircuitBreaker.snapshot(model)),
   });
   const withDebug = (body: Record<string, unknown>): Record<string, unknown> =>
     debugEnabled ? { ...body, debug: debugInfo() } : body;
 
-  const models = getGeminiModels();
   const groqModel = envValue('GROQ_STT_MODEL') ?? DEFAULT_GROQ_STT_MODEL;
   const groqLlmModel = envValue('GROQ_LLM_MODEL') ?? DEFAULT_GROQ_LLM_MODEL;
   const budget = new AttemptBudget(VOICE_TOTAL_BUDGET_MS);
@@ -230,6 +244,7 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
   let outcomeRetryAfter: string | null = null;
   let partialTranscript: string | null = null;
   let attempted = false;
+  let skippedByBreaker = false;
 
   const noteOutcome = (next: ResponseOutcome, retryAfter: string | null = null): void => {
     const currentPriority = outcome === null ? -1 : OUTCOME_PRIORITY[outcome];
@@ -306,52 +321,131 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
     );
   };
 
+  const geminiTimeoutFor = (model: string): number => {
+    if (model === models.primary) return VOICE_POLICY.timeouts.geminiPrimaryMs;
+    if (model === models.mid) return VOICE_POLICY.timeouts.geminiMidMs;
+    return VOICE_POLICY.timeouts.geminiLiteMs;
+  };
+
+  const runGeminiModel = async (
+    model: string,
+    baseTimeoutMs: number,
+    allowRetry: boolean,
+  ): Promise<GeminiOutcome> => {
+    if (!geminiKey) return { kind: 'failure', provider: `gemini:${model}` };
+    let retries = 0;
+    while (true) {
+      if (!budget.canStart()) {
+        geminiCircuitBreaker.releaseProbe(model);
+        return { kind: 'failure', provider: `gemini:${model}` };
+      }
+      attempted = true;
+      const attemptStartedAt = Date.now();
+      try {
+        const draft = await geminiVoiceIntake(
+          bytes,
+          mime,
+          geminiKey,
+          model,
+          budget.nextTimeout(baseTimeoutMs),
+          observe,
+        );
+        geminiCircuitBreaker.recordSuccess(model);
+        return draft.transcript
+          ? { kind: 'draft', draft, provider: `gemini:${model}` }
+          : { kind: 'empty', provider: `gemini:${model}` };
+      } catch (error) {
+        rememberFailure(error);
+        const reason = breakerFailureReason(error);
+        if (reason) geminiCircuitBreaker.recordFailure(model, reason);
+        if (
+          allowRetry &&
+          retries < VOICE_POLICY.retry.maxRetries &&
+          isRetryableGemini(error) &&
+          Date.now() - attemptStartedAt <= VOICE_POLICY.retry.fastWithinMs &&
+          budget.remainingMs() >= VOICE_POLICY.retry.delayMs + MIN_PROVIDER_ATTEMPT_MS
+        ) {
+          retries += 1;
+          await wait(VOICE_POLICY.retry.delayMs);
+          continue;
+        }
+        return { kind: 'failure', provider: `gemini:${model}` };
+      }
+    }
+  };
+
+  const runHedgedGemini = async (
+    primary: Promise<GeminiOutcome>,
+    nextModel: string,
+  ): Promise<{ outcome: GeminiOutcome; consumed: number }> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const hedgeSignal = new Promise<{ readonly kind: 'hedge' }>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ kind: 'hedge' }),
+        VOICE_POLICY.hedge.afterMs,
+      );
+    });
+    const first = await Promise.race([
+      primary.then((outcome) => ({ kind: 'primary' as const, outcome })),
+      hedgeSignal,
+    ]);
+    if (first.kind === 'primary') {
+      if (timer) clearTimeout(timer);
+      return { outcome: first.outcome, consumed: 1 };
+    }
+
+    // The primary is still silent. Start the next model only if it is healthy
+    // and the request still has enough budget for a useful attempt.
+    if (!budget.canStart() || !geminiCircuitBreaker.tryAcquire(nextModel)) {
+      return { outcome: await primary, consumed: 1 };
+    }
+
+    // The losing attempt is not aborted; its own short timeout bounds it. Its
+    // late result still updates breaker health for the next request.
+    const secondary = runGeminiModel(nextModel, geminiTimeoutFor(nextModel), false);
+    const choice = await raceWithPreference(
+      primary,
+      secondary,
+      (result) => result.kind === 'draft',
+      VOICE_POLICY.hedge.preferPrimaryWithinMs,
+    );
+    return { outcome: choice.value, consumed: 2 };
+  };
+
   providerLoop: for (const provider of order) {
     if (emptyProviders.has(provider)) continue;
 
     if (provider === 'gemini' && geminiKey) {
-      const geminiModels = [models.primary, models.mid, models.fallback].filter(
-        (model, index, all) => model.length > 0 && all.indexOf(model) === index,
-      );
-      for (const [index, model] of geminiModels.entries()) {
-        let retries = 0;
-        while (true) {
-          if (!budget.canStart()) break providerLoop;
-          attempted = true;
-          const attemptMs = index === 0 ? GEMINI_PRIMARY_TIMEOUT_MS : GEMINI_FALLBACK_TIMEOUT_MS;
-          const timeoutMs = budget.nextTimeout(attemptMs);
-          try {
-            const draft = await geminiVoiceIntake(
-              bytes,
-              mime,
-              geminiKey,
-              model,
-              timeoutMs,
-              observe,
-            );
-            const providerId = `gemini:${model}`;
-            if (draft.transcript) return respondDraft(draft, providerId);
-            noteOutcome('empty_transcript');
-            emptyProviders.add('gemini');
-            // Empty speech is retried once with the next configured provider.
-            break;
-          } catch (error) {
-            rememberFailure(error);
-            const retryDelay = GEMINI_RETRY_DELAYS_MS[retries];
-            if (
-              index === 0 &&
-              retryDelay !== undefined &&
-              isRetryableGemini(error) &&
-              budget.remainingMs() >= retryDelay + MIN_PROVIDER_ATTEMPT_MS
-            ) {
-              retries += 1;
-              await wait(retryDelay);
-              continue;
-            }
-            break;
-          }
+      let index = 0;
+      while (index < geminiModels.length) {
+        if (!budget.canStart()) break;
+        const model = geminiModels[index]!;
+        if (!geminiCircuitBreaker.tryAcquire(model)) {
+          skippedByBreaker = true;
+          index += 1;
+          continue;
         }
-        if (emptyProviders.has('gemini')) break;
+
+        const primaryPromise = runGeminiModel(model, geminiTimeoutFor(model), index === 0);
+        const nextModel = geminiModels[index + 1];
+        let result: GeminiOutcome;
+        let consumed = 1;
+        if (index === 0 && VOICE_POLICY.hedge.enabled && nextModel) {
+          const hedged = await runHedgedGemini(primaryPromise, nextModel);
+          result = hedged.outcome;
+          consumed = hedged.consumed;
+        } else {
+          result = await primaryPromise;
+        }
+
+        if (result.kind === 'draft') return respondDraft(result.draft, result.provider);
+        if (result.kind === 'empty') {
+          noteOutcome('empty_transcript');
+          emptyProviders.add('gemini');
+          // Empty speech is retried with the next configured provider.
+          break;
+        }
+        index += consumed;
       }
       continue;
     }
@@ -359,7 +453,7 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
     if (provider === 'groq' && groqKey && !isGroqAuthRejected()) {
       if (!budget.canStart()) break;
       attempted = true;
-      const timeoutMs = budget.nextTimeout(12_000);
+      const timeoutMs = budget.nextTimeout(VOICE_POLICY.timeouts.groqMs);
       try {
         const draft = await groqVoiceIntake(
           bytes,
@@ -397,6 +491,9 @@ export async function handleVoiceIntake(request: Request): Promise<Response> {
   if (outcome) return respondFailure(outcome);
 
   if (!attempted) {
+    if (skippedByBreaker) {
+      return respondFailure('provider_error');
+    }
     return errorResponse(503, 'not_configured', 'Voice intake is not configured.');
   }
   return respondFailure('provider_error');

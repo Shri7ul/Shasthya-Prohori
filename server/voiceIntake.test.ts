@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetRateLimits } from './http';
 import { resetGroqAuthState } from './groqAuth';
+import { resetGeminiCircuitBreaker } from './voiceCircuitBreaker';
 import { handleVoiceIntake } from './voiceIntake';
 import { MAX_AUDIO_BYTES } from './transcribe';
 import { EXTRACTION_SYSTEM_PROMPT } from './extraction';
@@ -64,6 +65,36 @@ function groqExtraction(symptoms: string[] = ['fever', 'headache']): Response {
   });
 }
 
+async function flushAsyncWork(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function stubVoiceRequest(bytes = new Uint8Array([1, 2, 3, 4])): Request {
+  const form = new FormData();
+  const blob = new Blob([bytes], { type: 'audio/webm' });
+  Object.defineProperty(blob, 'arrayBuffer', {
+    value: async () => bytes.slice().buffer,
+  });
+  form.append('audio', blob, 'voice.webm');
+  return {
+    method: 'POST',
+    url: 'https://example.test/api/voice-intake',
+    headers: new Headers({ 'content-type': 'multipart/form-data; boundary=test' }),
+    formData: async () => form,
+  } as unknown as Request;
+}
+
+function abortablePendingFetch(_input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+  });
+}
+
 async function errorCode(response: Response): Promise<string> {
   const body: unknown = await response.json();
   if (typeof body === 'object' && body !== null && 'error' in body) {
@@ -79,6 +110,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   resetRateLimits();
   resetGroqAuthState();
+  resetGeminiCircuitBreaker();
+  vi.useRealTimers();
 });
 
 describe('provider configuration', () => {
@@ -581,6 +614,164 @@ describe('handleVoiceIntake', () => {
     expect(body.debug.attempts[1]).toMatchObject({ httpStatus: 200, errorKind: 'ok' });
   });
 
+  it('does not retry a 503 that arrived after the fast-retry window', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_MID', '');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes('/models/gemini-3.8-flash:')) {
+        return new Promise((resolve) =>
+          setTimeout(() => resolve(new Response('{}', { status: 503 })), 3_000),
+        );
+      }
+      return Promise.resolve(
+        geminiReply({
+          transcript: 'জ্বর আছে।',
+          symptoms: ['fever'],
+          unmapped: [],
+          confidence: 'high',
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = handleVoiceIntake(stubVoiceRequest());
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(3_000);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { provider: string };
+    expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/models/gemini-3.8-flash:');
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/models/gemini-3.5-flash-lite:');
+  });
+
+  it('opens the breaker after a timeout, skips during cooldown, and probes after 120 s', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_MID', '');
+    vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockImplementationOnce(abortablePendingFetch).mockResolvedValueOnce(
+      geminiReply({
+        transcript: 'জ্বর আছে।',
+        symptoms: ['fever'],
+        unmapped: [],
+        confidence: 'high',
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const firstPending = handleVoiceIntake(stubVoiceRequest());
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(8_000);
+    const first = await firstPending;
+    expect(first.status).toBe(502);
+    const firstBody = (await first.json()) as {
+      error: { code: string };
+      debug: { breakers: Array<{ model: string; state: string; retryAfterMs: number }> };
+    };
+    expect(firstBody.error.code).toBe('provider_error');
+    expect(firstBody.debug.breakers).toEqual([
+      { model: 'gemini-3.8-flash', state: 'open', retryAfterMs: 120_000 },
+    ]);
+
+    const second = await handleVoiceIntake(stubVoiceRequest());
+    expect(second.status).toBe(502);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const secondBody = (await second.json()) as {
+      debug: { breakers: Array<{ model: string; state: string; retryAfterMs: number }> };
+    };
+    expect(secondBody.debug.breakers[0]).toMatchObject({ state: 'open' });
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    const third = await handleVoiceIntake(stubVoiceRequest());
+    expect(third.status).toBe(200);
+    const thirdBody = (await third.json()) as {
+      provider: string;
+      debug: {
+        answeredBy: string | null;
+        breakers: Array<{ model: string; state: string; retryAfterMs: number }>;
+      };
+    };
+    expect(thirdBody.provider).toBe('gemini:gemini-3.8-flash');
+    expect(thirdBody.debug.answeredBy).toBe('gemini:gemini-3.8-flash');
+    expect(thirdBody.debug.breakers[0]?.state).toBe('closed');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts the mid model after 4 s and prefers a primary that arrives within 500 ms', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    vi.stubEnv('GEMINI_MODEL_MID', 'gemini-3.6-flash');
+    vi.stubEnv('DEBUG_VOICE', '1');
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes('/models/gemini-3.8-flash:')) {
+        return new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                geminiReply({
+                  transcript: 'জ্বর আছে।',
+                  symptoms: ['fever'],
+                  unmapped: [],
+                  confidence: 'high',
+                }),
+              ),
+            5_200,
+          ),
+        );
+      }
+      if (url.includes('/models/gemini-3.6-flash:')) {
+        return new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                geminiReply({
+                  transcript: 'মাথাব্যথা।',
+                  symptoms: ['headache'],
+                  unmapped: [],
+                  confidence: 'medium',
+                }),
+              ),
+            1_000,
+          ),
+        );
+      }
+      return Promise.reject(new Error(`unexpected URL ${url}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = handleVoiceIntake(stubVoiceRequest());
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/models/gemini-3.6-flash:');
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(200);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      provider: string;
+      symptoms: string[];
+      debug: { answeredBy: string | null };
+    };
+    expect(body.provider).toBe('gemini:gemini-3.8-flash');
+    expect(body.symptoms).toEqual(['fever']);
+    expect(body.debug.answeredBy).toBe('gemini:gemini-3.8-flash');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('does not retry a non-retryable Gemini 400', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     vi.stubEnv('GEMINI_MODEL_FALLBACK', 'gemini-3.8-flash');
@@ -594,12 +785,11 @@ describe('handleVoiceIntake', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('retries the primary twice, then moves to Flash-Lite after a third 503', async () => {
+  it('retries the primary once, then moves to Flash-Lite after a second 503', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     vi.stubEnv('DEBUG_VOICE', '1');
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock
-      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(
@@ -619,23 +809,22 @@ describe('handleVoiceIntake', () => {
       debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
     };
     expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain(
       '/models/gemini-3.5-flash-lite:generateContent',
     );
     expect(body.debug.attempts.map((attempt) => attempt.httpStatus)).toEqual([
-      503, 503, 503, 200,
+      503, 503, 200,
     ]);
     expect(body.debug.answeredBy).toBe('gemini:gemini-3.5-flash-lite');
   });
 
-  it('uses the mid model after the primary retries are exhausted', async () => {
+  it('uses the mid model after the primary retry is exhausted', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
     vi.stubEnv('GEMINI_MODEL_MID', 'gemini-3.6-flash');
     vi.stubEnv('DEBUG_VOICE', '1');
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock
-      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(
@@ -655,13 +844,13 @@ describe('handleVoiceIntake', () => {
       debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
     };
     expect(body.provider).toBe('gemini:gemini-3.6-flash');
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain(
       '/models/gemini-3.6-flash:generateContent',
     );
     expect(body.debug.answeredBy).toBe('gemini:gemini-3.6-flash');
     expect(body.debug.attempts.map((attempt) => attempt.httpStatus)).toEqual([
-      503, 503, 503, 200,
+      503, 503, 200,
     ]);
   });
 
@@ -671,7 +860,6 @@ describe('handleVoiceIntake', () => {
     vi.stubEnv('DEBUG_VOICE', '1');
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock
-      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
@@ -692,11 +880,11 @@ describe('handleVoiceIntake', () => {
       debug: { attempts: Array<Record<string, unknown>>; answeredBy: string | null };
     };
     expect(body.provider).toBe('gemini:gemini-3.5-flash-lite');
-    expect(fetchMock).toHaveBeenCalledTimes(5);
-    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain(
       '/models/gemini-3.6-flash:generateContent',
     );
-    expect(String(fetchMock.mock.calls[4]?.[0])).toContain(
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain(
       '/models/gemini-3.5-flash-lite:generateContent',
     );
     expect(body.debug.answeredBy).toBe('gemini:gemini-3.5-flash-lite');

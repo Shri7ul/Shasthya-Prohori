@@ -16,11 +16,11 @@ After floods, dengue, dehydration from diarrhoea, and skin infections rise at th
 - Transparent client-side scoring with per-condition reasons and medical-safe Bangla wording.
 - Overall Low / Medium / High result; danger signs elevate the overall result to High.
 - Bangla voice intake: record, live timer, auto-stop at 30 s, transcript plus symptom chips from one `/api/voice-intake` request. The transcript stays editable.
-- Gemini model chain: `gemini-3.8-flash` primary → `gemini-3.6-flash` mid → `gemini-3.5-flash-lite` → Groq Whisper. The primary is retried twice on HTTP 500/503 (800 ms, then 1600 ms) before moving down the chain. Only the primary gets same-model retries. Set `GEMINI_MODEL_MID=` (empty) to skip the mid model.
+- Gemini model chain: `gemini-3.8-flash` primary → `gemini-3.6-flash` mid → `gemini-3.5-flash-lite` → Groq Whisper. A **fast** HTTP 500/503 gets one retry after 800 ms; a slow 500/503 or a timeout moves down the chain. If the primary is still silent after 4 s, the next Gemini model starts in parallel; the first valid answer wins, but a primary that lands within 500 ms is preferred. Set `GEMINI_MODEL_MID=` (empty) to skip the mid model.
 - Gemini now uses the stable **`POST /v1beta/models/{model}:generateContent`** API with inline audio, `systemInstruction`, and a JSON `responseSchema`. The old Interactions API beta path, `Api-Revision`, Gemini `store`/body `model`, and Gemini `temperature` were removed.
 - Gemini 3 thinking is set to the **minimum supported level**: `LOW` for `gemini-3.8-flash` (it does not support `MINIMAL`) and `MINIMAL` for `gemini-3.6-flash` and `gemini-3.5-flash-lite`.
-- Provider timeouts: Gemini primary **15 s**, Gemini mid and Lite **10 s each**, Groq text **12 s**, server total **35 s**. Retry sleeps count against the same budget. No provider starts after the budget is gone. The client aborts at **40 s** and offers a cancel button.
-- Dev-only diagnostics: send `x-voice-debug: 1` (non-production or `DEBUG_VOICE=1`). `debug.attempts` lists each model/status, and `debug.answeredBy` names the model that finally answered (`gemini:<model>` or `groq:<model>`) or `null`. The metadata never includes audio, transcript, or raw provider bodies.
+- Provider timeouts: Gemini primary **8 s**, mid **6 s**, Lite **8 s**, Groq text **8 s**, server total **35 s**. Retry sleeps count against the same budget. No provider starts after the budget is gone. A per-process breaker marks a Gemini model cooling for **120 s** after a 500/503 or timeout, skips it for new requests, and admits one probe after the window. The client aborts at **40 s** and offers a cancel button.
+- Dev-only diagnostics: send `x-voice-debug: 1` (non-production or `DEBUG_VOICE=1`). `debug.attempts` lists each model/status, `debug.answeredBy` names the model that finally answered (`gemini:<model>` or `groq:<model>`) or `null`, and `debug.breakers` shows each Gemini model's `closed` / `open` / `half_open` state with its remaining cooldown. The metadata never includes audio, transcript, or raw provider bodies.
 - Typed extraction also gets the 40 s client timeout, a **“লক্ষণ খুঁজছি…”** progress state, and a cancel button.
 - Extracted symptoms appear as removable chips. **Nothing is merged until the user taps “নির্বাচিত লক্ষণে যোগ করুন”**; the app never auto-advances.
 - If the LLM returns symptoms, the deterministic extractor may find additional ones from the transcript. Those are shown separately as **not pre-selected** suggestions under “আপনি কি এগুলোও বোঝাতে চেয়েছেন?”; tapping one adds it to the removable chips. If the LLM fails or returns no symptoms, local results behave as ordinary chips. Risk is still computed only after explicit confirmation.
@@ -88,10 +88,10 @@ The June 2022 presets are real archive queries, but the explicit 2× rule is str
 
 ```text
 microphone → POST /api/voice-intake
-             ├─ Gemini 3.8 Flash (audio + JSON schema, 15 s; 2 retries on 500/503)
-             ├─ Gemini 3.6 Flash (audio + JSON schema, 10 s)
-             ├─ Gemini 3.5 Flash-Lite (audio + JSON schema, 10 s)
-             └─ Groq Whisper → Gemini/Groq text extraction (12 s)
+             ├─ Gemini 3.8 Flash (audio + JSON schema, 8 s; one fast 500/503 retry)
+             ├─ Gemini 3.6 Flash (audio + JSON schema, 6 s; hedged after primary 4 s)
+             ├─ Gemini 3.5 Flash-Lite (audio + JSON schema, 8 s)
+             └─ Groq Whisper → Gemini/Groq text extraction (8 s)
                                       ↓
                  transcript + removable symptom chips
                                       ↓
@@ -193,7 +193,7 @@ npm test
 npm run build
 ```
 
-Current local result: **348 tests in 7 files pass**; TypeScript passes; Vite production build succeeds. The build precaches 37 entries (1,050.56 KiB); JS is **451.35 kB (gzip 134.73 kB)** and CSS is **53.67 kB (gzip 13.62 kB)**.
+Current local result: **362 tests in 9 files pass**; TypeScript passes; Vite production build succeeds. The build precaches 37 entries (1,050.56 KiB); JS is **451.35 kB (gzip 134.73 kB)** and CSS is **53.67 kB (gzip 13.62 kB)**.
 
 The weather tests cover: a qualified peak 10 days ago, an active flood, flat and noisy-flat rivers, all-null river with rain-only, empty/NaN input, exact `2×` and `0.8×` boundaries, live URL shape, historical date ranges, 8 s timeout, malformed JSON, offline, cache age, and malformed cache.
 
@@ -208,7 +208,8 @@ The weather tests cover: a qualified peak 10 days ago, an active flood, flat and
 ## Known limitations
 
 - No clinical validation, clinician review, or claim that the output is medical advice.
-- Live Gemini audio was tested once with a synthesized Bangla WAV (public TTS, not a microphone): `"আমার জ্বর আর বমি হচ্ছে"` returned `fever` + `persistent_vomiting`. The observed chain was primary 503 → primary retry timeout → mid timeout → `gemini-3.5-flash-lite` answered in 1.6 s; `answeredBy` was `gemini:gemini-3.5-flash-lite`. Groq audio and browser microphone capture remain covered by mocked tests/manual checks, not a live round trip.
+- Live Gemini audio was tested once with a synthesized Bangla WAV (public TTS, not a microphone): `"আমার জ্বর আর বমি হচ্ছে"` returned `fever` + `persistent_vomiting`. Before the latency hardening, the observed chain was primary 503 → primary retry timeout → mid timeout → `gemini-3.5-flash-lite` answered in 1.6 s; `answeredBy` was `gemini:gemini-3.5-flash-lite`. The current policy uses one fast retry, 8/6/8 s timeouts, a 120 s per-model breaker, and the 4 s hedge. Groq audio and browser microphone capture remain covered by mocked tests/manual checks, not a live round trip.
+- The breaker is per server process, not a shared store. On serverless platforms each warm instance learns independently, and a cold instance starts with a closed breaker.
 - No Vercel CLI/auth/deployment verification was performed.
 - The 2× GloFAS heuristic does not qualify the real June 2022 Sylhet Sadar or Sunamganj Sadar archive peaks, so the presets show an honest “no clear peak” note instead of a receding-flood status.
 - No photo analysis yet; the photo card stays disabled for the next day.

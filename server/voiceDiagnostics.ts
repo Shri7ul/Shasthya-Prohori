@@ -29,12 +29,19 @@ export interface VoiceAttemptDiagnostic {
   readonly ms: number;
 }
 
+export interface VoiceBreakerDiagnostic {
+  readonly model: string;
+  readonly state: 'closed' | 'open' | 'half_open';
+  readonly retryAfterMs: number;
+}
+
 export interface VoiceDebugInfo {
   readonly attempts: VoiceAttemptDiagnostic[];
   readonly audioBytes: number;
   readonly audioMime: string;
   readonly durationMsClient: number | null;
   readonly answeredBy: string | null;
+  readonly breakers: VoiceBreakerDiagnostic[];
 }
 
 export type VoiceAttemptObserver = (attempt: VoiceAttemptDiagnostic) => void;
